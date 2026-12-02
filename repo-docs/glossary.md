@@ -1,0 +1,20 @@
+# 项目术语表
+
+本页收录 SwipeReaper 文档中反复出现、且在本项目内具有特定边界的概念，帮助读者避免与通用 Android 术语混淆；欲按代码结构进一步查阅，可跳转[第一方代码责任地图](code-map.md)。
+
+| 术语 | 项目里的意思 | 延伸阅读 |
+| --- | --- | --- |
+| 白名单模式 (`MODE=whitelist`) | 默认动作是“放行名单内应用，强停其余所有非受保护第三方应用”；若同时开启允许强停系统应用，则仅额外强停写入黑名单中的非核心系统应用 | [Root 生命周期脚本与 WebUI 桥接](modules/module-lifecycle-and-webui.md) |
+| 黑名单模式 (`MODE=blacklist`) | 默认动作是“仅强停明确写入黑名单的应用”，其余第三方与系统应用在划卡后均不受影响 | [事件流鉴权、防抖与保护机制](modules/event-stream-and-guard.md) |
+| 控制桥接脚本 (`control.sh`) | Root 模块的命令行控制桥接后端（`module/control.sh`），同时服务于 `action.sh` 与 WebUI，负责状态查询、暂停/恢复切换、名单/配置原子读写与历史查询 | [Root 生命周期脚本与 WebUI 桥接](modules/module-lifecycle-and-webui.md) |
+| WebUI 控制逻辑 (`app.mjs`) | 独立浏览器端模块（`module/webroot/app.mjs`），负责 Monet 极性探测、三页签状态管理、分页与差异渲染，并通过 `api.mjs` 调用控制桥接脚本 | [Root 生命周期脚本与 WebUI 桥接](modules/module-lifecycle-and-webui.md) |
+| 命令执行特征 (`AndroidExecutor`) | `daemon/src/scheduler.rs` 定义的 Android 命令执行抽象，将真实 `am`/`cmd` 调用与延迟防抖及强停调度解耦，便于宿主机单元测试注入桩实现 | [事件流鉴权、防抖与保护机制](modules/event-stream-and-guard.md) |
+| 系统 UID 门禁 | 守护进程借助 `logcat -v threadtime,uid` 校验每条事件日志的发送者身份，只承认 UID 为 `1000` 或 `system` 的系统进程消息，防止普通应用自行调用事件日志接口发起伪造 | [事件流鉴权、防抖与保护机制](modules/event-stream-and-guard.md) |
+| 任务表 (`TaskMap`) | 守护进程维护在内存中的任务编号到应用包名和用户编号的映射表，开机预热并随系统事件实时更新，容量限制在 512 条并按最久未活跃顺序淘汰 | [一次真实划卡的端到端运行跟踪](walkthroughs/one-real-run.md) |
+| 防抖取消代数 | 为每个 `(user_id, package)` 维护的单调递增序号，用于在延迟倒计时结束前因用户重新切换回该应用而让已入队的强停任务失效 | [事件流鉴权、防抖与保护机制](modules/event-stream-and-guard.md) |
+| 历史重放门控 | 守护进程附着事件流初期跨越横幅和空白行、专门识别并跳过 `-T 1` 带出的重启前旧划卡事件的保护窗口，避免开机或重连瞬间误杀 | [事件流鉴权、防抖与保护机制](modules/event-stream-and-guard.md) |
+| 核心保护名单 | 由系统关键包、输入法、当前默认桌面与各类 Root/模块管理器构成的不可强停防线，即使被人工写入黑名单也会在运行前被强制豁免 | [事件流鉴权、防抖与保护机制](modules/event-stream-and-guard.md) |
+| 音频豁免 | 到期强停前综合音频配置与媒体会话状态判断应用是否正在播放声音，包含通过系统进程表将低版本 Android 的用户与进程号反查为包名 | [事件流鉴权、防抖与保护机制](modules/event-stream-and-guard.md) |
+| 双锁协同 | 控制脚本与守护进程之间通过操作互斥锁防止配置竞态、再通过共享 I/O 锁确保日志截断与历史清空互不覆盖的并发隔离设计 | [Root 生命周期脚本与 WebUI 桥接](modules/module-lifecycle-and-webui.md) |
+
+证据状态：除特别标注外，本页基于当前源码已确认。

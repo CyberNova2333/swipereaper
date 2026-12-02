@@ -1,0 +1,162 @@
+<h1 align="center">SwipeReaper (<code>swipereaper</code>)</h1>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg" alt="License: AGPL-3.0-only" /></a>
+  <a href="#核心架构与零轮询设计"><img src="https://img.shields.io/badge/Daemon-Rust%20arm64--v8a%20Static-DE542C.svg" alt="Rust arm64-v8a Static" /></a>
+  <a href="#目录结构与模块职责"><img src="https://img.shields.io/badge/Root-Magisk%20%C2%B7%20KernelSU%20%C2%B7%20APatch-2E7D32.svg" alt="Magisk / KernelSU / APatch" /></a>
+  <a href="#webui-控制台"><img src="https://img.shields.io/badge/WebUI-MD3%20%2B%20Monet-6750A4.svg" alt="MD3 Monet WebUI" /></a>
+</p>
+
+<p align="center">
+  <strong>简体中文</strong> | <a href="README.en.md">English</a> · <a href="repo-docs/README.md">架构导读 (repo-docs)</a> · <a href="#真机调试清单adb-shell">真机调试清单</a> · <a href="#开源协议-license">开源协议</a>
+</p>
+
+面向 **Magisk / KernelSU / APatch** 的轻量级“划卡即停” Android Root 模块（`arm64-v8a` 静态链接原生守护进程）：当用户在最近任务（Recents）中划掉某个应用卡片时，自动经防抖、多用户前台确认、音频播放豁免与硬编码核心保护校验后执行 `am force-stop`，彻底清理后台残留进程，同时以纯事件阻塞架构保持极低的内存与电量开销。
+
+---
+
+## 核心架构与零轮询设计
+
+```text
+  logcat -b events -v threadtime,uid -T 1 -s <tags>   ──(阻塞读取 + UID 1000 鉴权)──▶ TaskMap (512 上限 LRU)
+                                                                                          │
+  /data/adb/swipereaper/{config.conf,whitelist.txt,blacklist.txt,paused}                  ▼
+       │                                                                       识别 wm_task_removed
+       └──(inotify + pipe2 + poll(-1) 零轮询热重载)──▶ ConfigStore ──▶ Condvar 防抖延迟队列 (DELAY_MS)
+                                                                                          │
+                                                                                          ▼
+                                                               前台复核 + 保护护栏 + 音频豁免 ──▶ am force-stop
+```
+
+1. **零轮询事件驱动**：
+   - 主线程阻塞读取 `/system/bin/logcat -b events -v threadtime,uid -T 1 -s ...`（源头过滤只接收任务与活动焦点标签，丢弃 `stderr` 防止管道写满阻塞）；`logd` 重启或断开后按 `1s -> 2s -> 4s -> 8s -> 15s -> 30s` 退避重连，并重新通过 `dumpsys activity recents` 刷新任务表。
+   - 配置热重载线程通过 `inotify_init1` + 自管道 `poll(-1)` 无限期休眠监听 `/data/adb/swipereaper/` 变更；延迟执行线程通过 `Condvar` 休眠等待到期，**全程无高频轮询**。
+2. **安全鉴权与多维防误杀护栏**：
+   - **系统 UID 鉴权**：解析 `threadtime,uid` 中的发送方 UID，仅信任 `1000` / `system` 发出的 `wm_*` / `am_*` 事件，忽略应用进程可自行发送的 `*_on_resume_called`，防止本地应用伪造恢复或撤卡事件绕过/误杀。
+   - **硬编码 + 动态核心保护**：始终跳过 `android`、`com.android.systemui`、`com.android.phone`、`com.android.settings`、`com.android.providers.*`、`com.google.android.gms`、Magisk（含通过 `magisk --sqlite` 发现的隐藏包名）/ KernelSU / KSU WebUI / APatch / MMRL / LSPosed，以及动态识别的当前默认桌面（Launcher）和全部启用输入法（IME）。
+   - **多用户与音频二次确认**：待强停任务按 `(user_id, package)` 隔离调度；防抖期内若切回该应用立即取消；到期后复核 `dumpsys activity activities` 与 `SKIP_ACTIVE_AUDIO`（同时兼容 Android 10–12 `dumpsys audio` `u/pid` 反查与 `media_session` 播放态），300ms 短时批缓存减少“一键全部清除”时的重复 Binder 查询。
+3. **跨框架兼容性与存储保护**：
+   - 安装脚本、异步有界 `service.sh`、`action.sh`、`uninstall.sh` 与 `control.sh` 均采用纯 POSIX `sh`（兼容 `mksh`、BusyBox `ash` 与 `dash`），自动探测 Magisk / KernelSU / APatch BusyBox。
+   - 通过共享 `$STATE/io.lock` 与 `swipereaper.log` `512KB` 自动原子截断（保留最近 `128KB`）防止磁盘写满或清空竞态；`state.json` 与 `history.tsv` 实时记录运行状态与最近强停/跳过台账。
+
+---
+
+## 目录结构与模块职责
+
+```text
+swipereaper/
+├── daemon/                         # Rust 2021 原生守护进程 (aarch64-linux-android 静态 ELF)
+│   ├── Cargo.toml                  # 零外部 crate 依赖；opt-level=z + LTO + panic=abort + strip
+│   └── src/
+│       ├── main.rs                 # 参数解析、flock 单例锁、信号处理与三线程协调
+│       ├── sys.rs                  # ABI 安全 POSIX FFI、自管道、inotify、O_NOFOLLOW 原子写与超时命令执行
+│       ├── config.rs               # config.conf / whitelist.txt / blacklist.txt 解析与热重载
+│       ├── logger.rs               # 512KB 轮转日志、history.tsv 追加与压缩、state.json 导出
+│       ├── events.rs               # UID 校验、多 ROM wm_task_removed 与 dumpsys 解析
+│       ├── task_map.rs             # 有界（512）O(1) LRU TaskID -> 包名映射表
+│       ├── guard.rs                # 核心保护、隐藏 Magisk 与多用户桌面/IME/第三方分类
+│       ├── scheduler.rs            # Condvar 防抖队列、300ms 批缓存与 am force-stop 执行器
+│       └── logcat.rs               # logcat -b events 阻塞读取、-T 1 历史重放门控与指数退避重连
+├── module/                         # 刷入包载荷模板（build.sh 打包时复制）
+│   ├── META-INF/com/google/android/{update-binary,updater-script}
+│   ├── defaults/{config.conf,whitelist.txt,blacklist.txt}
+│   ├── lib/common.sh               # 跨框架 BusyBox 探测、flock/.ctl.lock、JSON 转义与原子配置读写
+│   ├── webroot/                    # Material Design 3 + KernelSU Monet WebUI
+│   │   ├── {index.html,style.css,api.mjs,app.mjs}
+│   │   └── vendor/{kernelsu.mjs,LICENSE-kernelsu.txt,NOTICE.txt}
+│   ├── module.prop                 # id=swipereaper, version=v1.0.0
+│   ├── skip_mount                  # 跳过系统分区挂载
+│   ├── customize.sh                # arm64-v8a 校验与 /data/adb/swipereaper/ 保留升级
+│   ├── service.sh                  # sys.boot_completed=1 后异步延迟 10s 拉起守护进程
+│   ├── action.sh                   # 一键切换监听运行/暂停并输出统计与最近记录
+│   ├── uninstall.sh                # 停止守护进程并清理运行态文件（可选清空配置）
+│   └── control.sh                  # WebUI 后端严格白名单 JSON CLI 桥接
+├── tests/                          # Rust 单测 (daemon/src/*.rs)、Shell 集成测试与 WebUI 测试
+├── repo-docs/                      # 中文仓库导读与源码证据映射
+├── .github/workflows/              # checks.yml / release.yml / sync-assets-licenses.yml
+├── build.sh                        # 一键交叉编译 arm64-v8a 静态 ELF 并打包 SwipeReaper-v1.0.0.zip
+└── Makefile                        # build / daemon / test / lint / clean
+```
+
+---
+
+## WebUI 控制台
+
+模块内置兼容 **KernelSU / KSU Next / APatch / MMRL** 的 Material Design 3 响应式 WebUI（跟随宿主 Monet 取色及自动/浅色/深色主题）：
+- **应用名单**：支持 `MODE=whitelist`（白名单豁免）与 `MODE=blacklist`（黑名单强停）；开启 `ALLOW_SYSTEM_APPS=true` 时可在白名单模式下直接勾选/移除非核心系统应用至 `blacklist.txt`；提供渐进分页（每次加载 200 条）、异步包名图标/标签解析、手动增删包名及强制保护锁死校验。
+- **拦截记录**：实时展示近期强停/跳过原因（如 `active-audio`、`foreground`、`core-protected`）与完整可搜索日志流。
+- **策略设置**：一键切换工作模式、调节 `DELAY_MS`（`100–30000ms`）、音频豁免、系统应用强停、卸载清理开关与日志级别，所有变更自动热重载无需重启手机。
+
+---
+
+## 配置文件说明（`/data/adb/swipereaper/`）
+
+模块安装或升级时仅补全缺失模板，**绝不覆盖**用户已有配置：
+
+| 文件 | 默认值 / 格式说明 |
+| --- | --- |
+| `config.conf` | `MODE=whitelist`、`DELAY_MS=800`、`SKIP_ACTIVE_AUDIO=true`、`ALLOW_SYSTEM_APPS=false`、`LOG_LEVEL=info`、`PURGE_ON_UNINSTALL=false` |
+| `whitelist.txt` | 每行一个包名，支持 `#` 注释；白名单模式下划掉名单内应用时跳过强停 |
+| `blacklist.txt` | 每行一个包名，支持 `#` 注释；黑名单模式强停目标，或白名单+`ALLOW_SYSTEM_APPS=true` 时允许强停的系统应用列表 |
+| `swipereaper.log` | 守护运行日志，达 `512KB` 自动保留最近 `128KB` 截断 |
+| `history.tsv` | 最近划卡强停与跳过记录（保留最新 200 条） |
+| `state.json` | 守护运行态快照（PID、模式、计数、识别到的桌面与输入法） |
+
+---
+
+## 本地构建与测试
+
+构建环境依赖：`rustc`/`cargo`（含 `aarch64-linux-android` target）、Android NDK r26+、`zip`、`shellcheck`、`node`、`dash`/`busybox`。
+
+```sh
+# 1. 运行全部宿主测试（Rust 单测 + Shell 集成测试 + WebUI 测试）
+make test
+
+# 2. 运行 ShellCheck 严格 POSIX 静态检查
+make lint
+
+# 3. 交叉编译 arm64-v8a 静态剥离二进制并打包 dist/SwipeReaper-v1.0.0.zip
+./build.sh
+```
+
+在 GitHub Actions「[构建与发版](.github/workflows/release.yml)」中，推送 `v*` 标签或手动触发 `workflow_dispatch`（默认勾选 `dry_run` 仅演练构建，取消勾选即发布 Release）会自动校验测试、编译静态产物并生成附带 `SHA256SUMS` 的发行包。
+
+---
+
+## 真机调试清单（`adb shell`）
+
+> 说明：以下检查命令用于在已获取 Root 权限的真机上核对不同 ROM 的 `events` 日志与 `dumpsys` 输出；本地构建环境未连接真机时仅完成宿主单测、Shell/WebUI 测试与 NDK 交叉编译。
+
+1. **验证不同 ROM 的 `wm_task_removed` 与 UID 字段格式**（AOSP / HyperOS / ColorOS / OneUI）：
+   ```sh
+   adb shell su -c "logcat -b events -v threadtime,uid -s wm_task_removed am_remove_task wm_task_created wm_create_activity wm_set_resumed_activity"
+   ```
+   划掉卡片后确认每行发送方 UID 为 `1000`/`system`，并观察末尾 `reason` 字段：
+   - **AOSP Android 14–16**：`wm_task_removed: [142,98765432,0,removeTask]`
+   - **AOSP Android 10–13**：`wm_task_removed: [142,removeTask]` 或 `am_remove_task: [142,1]`
+   - **HyperOS / ColorOS / OxygenOS / OneUI**：常见 `removeTask: remove-task`、`removeTask:by-recents`、`cleanRecentTask`、`clearAllTasks`、`swiped` 等。若遇特定 OEM 新增划卡 reason，可在 `config.conf` 开启 `LOG_LEVEL=debug` 后观察 `Ignoring non-swipe task removal` 日志反馈至 Issue。
+
+2. **验证 Recents 初始化与安全护栏探测输出**：
+   ```sh
+   adb shell su -c "dumpsys activity recents | grep -E 'Recent #|Task\{|realActivity=|userId='"
+   adb shell su -c "dumpsys activity activities | grep -E 'topResumedActivity=|mResumedActivity:|mFocusedApp='"
+   adb shell su -c "cmd package resolve-activity --brief -c android.intent.category.HOME -a android.intent.action.MAIN"
+   adb shell su -c "settings get secure default_input_method; settings get secure enabled_input_methods"
+   adb shell su -c "dumpsys audio | grep -iE 'state:started|AudioPlaybackConfiguration'"
+   adb shell su -c "dumpsys media_session | grep -E 'package=|active=|PlaybackState'"
+   ```
+
+3. **验证守护进程状态、内存占用与热重载**：
+   ```sh
+   adb shell su -c "ps -ef | grep swipereaperd; grep VmRSS /proc/\$(cat /data/adb/swipereaper/swipereaper.pid)/status"
+   adb shell su -c "cat /data/adb/swipereaper/state.json"
+   adb shell su -c "tail -n 40 /data/adb/swipereaper/swipereaper.log"
+   ```
+
+---
+
+## 开源协议 (License)
+
+- 本项目第一方源码、守护进程、模块脚本、WebUI（第三方组件除外）及文档以 **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)** 发布，完整协议正文见 [LICENSE](LICENSE)。
+- **附加条款与资产规则**：本项目依据 GNU AGPLv3 第 7 条适用 [`LICENSE-ADDITIONAL_TERMS-zh-CN.md`](LICENSE-ADDITIONAL_TERMS-zh-CN.md)（v1.6.7-r4；英文参考译文：[`LICENSE-ADDITIONAL_TERMS-en.md`](LICENSE-ADDITIONAL_TERMS-en.md)，以简体中文完整版正文为准），对来源陈述、修改标识、禁止冒充、扩展模块有条件附加许可及项目标识边界作出补充约定；工程实施说明见 [`IMPLEMENTATION-GUIDE.zh-en.md`](IMPLEMENTATION-GUIDE.zh-en.md)，人员署名、AI 辅助工具、第三方组件与资产清单见 [`ASSETS_LICENSES.md`](ASSETS_LICENSES.md)。
+- **随包第三方组件**：`module/webroot/vendor/kernelsu.mjs` 为未修改的上游 `kernelsu@3.3.0` JavaScript 库（[Apache-2.0](module/webroot/vendor/LICENSE-kernelsu.txt)，来源说明见 [NOTICE.txt](module/webroot/vendor/NOTICE.txt)），遵循其原有许可。
