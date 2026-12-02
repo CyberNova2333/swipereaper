@@ -3,15 +3,16 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::config::{is_valid_package_name, ConfigStore};
 use crate::events::{is_package_playing_audio_for_user, parse_foreground_targets};
-use crate::guard::{evaluate_stop_decision, GuardState, StopDecision};
+use crate::guard::{confirm_dynamic_protection_for_user, evaluate_stop_decision, DynamicProtection, GuardState, StopDecision};
 use crate::logger::{append_history, Logger};
-use crate::sys::{self, run_command_timeout};
+use crate::sys::{self, run_command_complete, CmdOutput};
 
 const BATCH_DUMPSYS_TTL: Duration = Duration::from_millis(300);
 const UID_MAP_TTL: Duration = Duration::from_secs(60);
@@ -93,15 +94,16 @@ impl StopCounters {
 }
 
 pub trait ExecutorBackend: Send + Sync {
-    fn query_foreground_packages(&self) -> HashSet<String>;
-    fn query_foreground_targets(&self) -> HashSet<(Option<i32>, String)> {
-        self.query_foreground_packages()
+    fn confirm_dynamic_protection(&self, cached: &DynamicProtection, user_id: i32) -> Result<DynamicProtection, String>;
+    fn query_foreground_packages(&self) -> Result<HashSet<String>, String>;
+    fn query_foreground_targets(&self) -> Result<HashSet<(Option<i32>, String)>, String> {
+        Ok(self.query_foreground_packages()?
             .into_iter()
             .map(|p| (None, p))
-            .collect()
+            .collect())
     }
-    fn is_playing_audio(&self, pkg: &str) -> bool;
-    fn is_playing_audio_for_user(&self, pkg: &str, _user_id: i32) -> bool {
+    fn is_playing_audio(&self, pkg: &str) -> Result<bool, String>;
+    fn is_playing_audio_for_user(&self, pkg: &str, _user_id: i32) -> Result<bool, String> {
         self.is_playing_audio(pkg)
     }
     fn force_stop(&self, pkg: &str, user_id: i32) -> Result<(), String>;
@@ -115,7 +117,8 @@ struct DumpsysBatchCache {
     audio_raw: String,
     media_raw: String,
     uid_map_at: Option<Instant>,
-    uid_to_pkg: HashMap<u32, String>,
+    uid_map_stamp: Option<(u64, u64, i64, i64)>,
+    uid_to_packages: HashMap<u32, HashSet<String>>,
 }
 
 pub struct AndroidExecutor {
@@ -129,198 +132,183 @@ impl AndroidExecutor {
         }
     }
 
-    fn get_audio_and_media(&self) -> (String, String) {
+    fn get_audio_and_media(&self) -> Result<(String, String), String> {
         {
             let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(at) = guard.audio_at {
                 if at.elapsed() < BATCH_DUMPSYS_TTL {
-                    return (guard.audio_raw.clone(), guard.media_raw.clone());
+                    return Ok((guard.audio_raw.clone(), guard.media_raw.clone()));
                 }
             }
         }
-        let audio = run_command_timeout(
+        let audio = run_command_complete(
             "/system/bin/dumpsys",
             &["audio"],
             Duration::from_secs(2),
             256 * 1024,
         )
-        .map(|o| o.stdout)
-        .unwrap_or_default();
+        .map(|o| o.stdout)?;
 
-        let media = run_command_timeout(
+        let media = run_command_complete(
             "/system/bin/dumpsys",
             &["media_session"],
             Duration::from_secs(2),
             256 * 1024,
         )
-        .map(|o| o.stdout)
-        .unwrap_or_default();
+        .map(|o| o.stdout)?;
 
+        if audio.trim().is_empty() || media.trim().is_empty() {
+            return Err("audio protection query returned no data".into());
+        }
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         guard.audio_at = Some(Instant::now());
         guard.audio_raw = audio.clone();
         guard.media_raw = media.clone();
-        (audio, media)
+        Ok((audio, media))
     }
 
-    fn resolve_uid_pid(&self, uid: u32, pid: u32) -> Option<String> {
-        if pid > 0 {
-            if let Ok(bytes) = fs::read(format!("/proc/{pid}/cmdline")) {
-                let first = bytes.split(|&b| b == 0).next().unwrap_or(&[]);
-                if let Ok(s) = std::str::from_utf8(first) {
-                    let pkg = s.split(':').next().unwrap_or("").trim();
-                    if is_valid_package_name(pkg) {
-                        return Some(pkg.to_string());
-                    }
-                }
-            }
-        }
-        let app_id = uid % 100_000;
-        let stale = {
-            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .uid_map_at
-                .map(|t| t.elapsed() >= UID_MAP_TTL)
-                .unwrap_or(true)
-        };
-        if stale {
-            let map = load_uid_to_pkg_map();
-            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if !map.is_empty() {
-                guard.uid_to_pkg = map;
-            }
-            guard.uid_map_at = Some(Instant::now());
-        }
-        let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .uid_to_pkg
-            .get(&app_id)
-            .or_else(|| guard.uid_to_pkg.get(&uid))
-            .cloned()
+    fn audio_uid_map(&self, pkg: &str) -> Result<HashMap<u32, HashSet<String>>, String> {
+        self.audio_uid_map_at(pkg, Path::new("/data/system/packages.list"), load_uid_to_pkg_map)
     }
+
+    fn audio_uid_map_at(
+        &self, pkg: &str, source: &Path,
+        load: impl FnOnce() -> Result<HashMap<u32, HashSet<String>>, String>,
+    ) -> Result<HashMap<u32, HashSet<String>>, String> {
+        let stamp = uid_map_stamp(source);
+        {
+            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if stamp.is_some() && stamp == guard.uid_map_stamp
+                && guard.uid_map_at.is_some_and(|at| at.elapsed() < UID_MAP_TTL)
+                && guard.uid_to_packages.values().any(|packages| packages.contains(pkg)) {
+                return Ok(guard.uid_to_packages.clone());
+            }
+        }
+        let map = load()?;
+        if stamp != uid_map_stamp(source) {
+            return Err("package ownership changed during the audio query".into());
+        }
+        if !map.values().any(|packages| packages.contains(pkg)) {
+            return Err("audio package ownership could not be verified".into());
+        }
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.uid_to_packages = map.clone();
+        guard.uid_map_at = Some(Instant::now());
+        guard.uid_map_stamp = stamp;
+        Ok(map)
+    }
+
 }
 
-fn load_uid_to_pkg_map() -> HashMap<u32, String> {
-    let mut map = HashMap::new();
-    if let Ok(content) = fs::read_to_string("/data/system/packages.list") {
-        for line in content.lines() {
-            let mut parts = line.split_whitespace();
-            let Some(pkg) = parts.next() else { continue };
-            let Some(uid_str) = parts.next() else { continue };
-            if is_valid_package_name(pkg) {
-                if let Ok(uid) = uid_str.parse::<u32>() {
-                    map.entry(uid % 100_000)
-                        .or_insert_with(|| pkg.to_string());
-                }
-            }
-        }
-        if !map.is_empty() {
-            return map;
-        }
-    }
-    if let Ok(out) = run_command_timeout(
-        "/system/bin/pm",
-        &["list", "packages", "-U"],
-        Duration::from_secs(3),
-        512 * 1024,
-    ) {
-        for line in out.stdout.lines() {
-            // format: package:com.example.app uid:10234
-            let trimmed = line.trim();
-            let rest = trimmed.strip_prefix("package:").unwrap_or(trimmed);
-            let mut parts = rest.split_whitespace();
-            let Some(pkg) = parts.next() else { continue };
-            for tok in parts {
-                if let Some(u) = tok.strip_prefix("uid:") {
-                    if let Ok(uid) = u.parse::<u32>() {
-                        if is_valid_package_name(pkg) {
-                            map.entry(uid % 100_000)
-                                .or_insert_with(|| pkg.to_string());
-                        }
-                    }
-                }
-            }
+fn uid_map_stamp(path: &Path) -> Option<(u64, u64, i64, i64)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec()))
+}
+
+// Package ownership comes from PackageManager, never the process-controlled argv[0].
+fn parse_uid_to_pkg_map(content: &str, pm_format: bool) -> HashMap<u32, HashSet<String>> {
+    let mut map: HashMap<u32, HashSet<String>> = HashMap::new();
+    for line in content.lines() {
+        let mut parts = line.trim().strip_prefix("package:").unwrap_or(line.trim()).split_whitespace();
+        let Some(pkg) = parts.next() else { continue };
+        if !is_valid_package_name(pkg) { continue; }
+        let uid = if pm_format {
+            parts.find_map(|part| part.strip_prefix("uid:").and_then(|u| u.parse::<u32>().ok()))
+        } else {
+            parts.next().and_then(|u| u.parse::<u32>().ok())
+        };
+        if let Some(uid) = uid {
+            map.entry(uid % 100_000).or_default().insert(pkg.to_string());
         }
     }
     map
 }
 
+fn load_uid_to_pkg_map() -> Result<HashMap<u32, HashSet<String>>, String> {
+    if let Ok(content) = fs::read_to_string("/data/system/packages.list") {
+        let map = parse_uid_to_pkg_map(&content, false);
+        if !map.is_empty() { return Ok(map); }
+    }
+    let out = run_command_complete(
+        "/system/bin/pm", &["list", "packages", "-U"], Duration::from_secs(3), 512 * 1024,
+    )?;
+    let map = parse_uid_to_pkg_map(&out.stdout, true);
+    if map.is_empty() {
+        Err("audio UID ownership query returned no packages".into())
+    } else {
+        Ok(map)
+    }
+}
+
+fn force_stop_for_user(
+    pkg: &str,
+    user_id: i32,
+    mut runner: impl FnMut(&[&str]) -> Result<CmdOutput, String>,
+) -> Result<(), String> {
+    if user_id < 0 || !is_valid_package_name(pkg) {
+        return Err("force-stop requires a validated package and explicit Android user".into());
+    }
+    let user = user_id.to_string();
+    let output = runner(&["force-stop", "--user", &user, pkg])?;
+    if output.exit_code == 0 && !output.stdout_truncated {
+        Ok(())
+    } else {
+        Err(format!("am force-stop exit={}: {}", output.exit_code, output.stderr.trim()))
+    }
+}
+
 impl ExecutorBackend for AndroidExecutor {
-    fn query_foreground_packages(&self) -> HashSet<String> {
-        self.query_foreground_targets()
-            .into_iter()
-            .map(|(_, p)| p)
-            .collect()
+    fn confirm_dynamic_protection(&self, cached: &DynamicProtection, user_id: i32) -> Result<DynamicProtection, String> {
+        confirm_dynamic_protection_for_user(cached, user_id)
     }
 
-    fn query_foreground_targets(&self) -> HashSet<(Option<i32>, String)> {
+    fn query_foreground_packages(&self) -> Result<HashSet<String>, String> {
+        Ok(self.query_foreground_targets()?
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect())
+    }
+
+    fn query_foreground_targets(&self) -> Result<HashSet<(Option<i32>, String)>, String> {
         {
             let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(at) = guard.fg_at {
                 if at.elapsed() < BATCH_DUMPSYS_TTL {
-                    return guard.fg_targets.clone();
+                    return Ok(guard.fg_targets.clone());
                 }
             }
         }
-        let targets = match run_command_timeout(
-            "/system/bin/dumpsys",
-            &["activity", "activities"],
-            Duration::from_secs(3),
-            512 * 1024,
-        ) {
-            Ok(out) => parse_foreground_targets(&out.stdout),
-            Err(_) => HashSet::new(),
-        };
+        let output = run_command_complete(
+            "/system/bin/dumpsys", &["activity", "activities"], Duration::from_secs(3), 512 * 1024,
+        )?;
+        let targets = parse_foreground_targets(&output.stdout);
+        if targets.is_empty() {
+            return Err("foreground protection query returned no recognized targets".into());
+        }
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         guard.fg_at = Some(Instant::now());
         guard.fg_targets = targets.clone();
-        targets
+        Ok(targets)
     }
 
-    fn is_playing_audio(&self, pkg: &str) -> bool {
+    fn is_playing_audio(&self, pkg: &str) -> Result<bool, String> {
         self.is_playing_audio_for_user(pkg, -1)
     }
 
-    fn is_playing_audio_for_user(&self, pkg: &str, user_id: i32) -> bool {
-        let (audio, media) = self.get_audio_and_media();
-        is_package_playing_audio_for_user(pkg, user_id, &audio, &media, &|uid, pid| {
-            self.resolve_uid_pid(uid, pid)
-        })
+    fn is_playing_audio_for_user(&self, pkg: &str, user_id: i32) -> Result<bool, String> {
+        let (audio, media) = self.get_audio_and_media()?;
+        let uid_map = self.audio_uid_map(pkg)?;
+        Ok(is_package_playing_audio_for_user(pkg, user_id, &audio, &media, &|uid, _pid| {
+            uid_map.get(&(uid % 100_000))
+                .filter(|packages| packages.contains(pkg))
+                .map(|_| pkg.to_string())
+        }))
     }
 
     fn force_stop(&self, pkg: &str, user_id: i32) -> Result<(), String> {
-        let user_str = user_id.to_string();
-        let args: Vec<&str> = if user_id > 0 {
-            vec!["force-stop", "--user", &user_str, pkg]
-        } else {
-            vec!["force-stop", pkg]
-        };
-        let out = run_command_timeout("/system/bin/am", &args, Duration::from_secs(5), 16 * 1024)?;
-        if out.exit_code == 0 {
-            return Ok(());
-        }
-        // Fallback if OEM/older ROM rejects `--user` on `am force-stop`
-        if user_id > 0 {
-            let fallback = run_command_timeout(
-                "/system/bin/am",
-                &["force-stop", pkg],
-                Duration::from_secs(5),
-                16 * 1024,
-            )?;
-            if fallback.exit_code == 0 {
-                return Ok(());
-            }
-            return Err(format!(
-                "am force-stop exit={} {}",
-                fallback.exit_code,
-                fallback.stderr.trim()
-            ));
-        }
-        Err(format!(
-            "am force-stop exit={} {}",
-            out.exit_code,
-            out.stderr.trim()
-        ))
+        force_stop_for_user(pkg, user_id, |args| {
+            run_command_complete("/system/bin/am", args, Duration::from_secs(5), 16 * 1024)
+        })
     }
 }
 
@@ -360,7 +348,10 @@ impl Scheduler {
         reason: String,
         delay: Duration,
     ) {
-        let norm_user = user_id.max(0);
+        if user_id < 0 || !is_valid_package_name(&package) {
+            return;
+        }
+        let norm_user = user_id;
         let key = (norm_user, package.clone());
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune_cancel_gen_if_needed(&mut inner);
@@ -496,6 +487,11 @@ impl Scheduler {
         }
     }
 
+    #[cfg(test)]
+    pub fn pending_for_test(&self) -> Vec<PendingStop> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).pending.values().cloned().collect()
+    }
+
     fn is_cancelled(&self, item: &PendingStop) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
@@ -567,7 +563,8 @@ impl Scheduler {
         // Refresh dynamic protection cache lazily if older than 15 seconds
         guard_state.refresh_dynamic_if_stale(Duration::from_secs(15));
         let dyn_prot = guard_state.snapshot_dynamic();
-        let is_third_party = guard_state.is_third_party_for_user(&item.package, item.user_id);
+        let is_third_party = dyn_prot.validated
+            && guard_state.is_third_party_for_user(&item.package, item.user_id);
 
         match evaluate_stop_decision(
             &item.package,
@@ -600,8 +597,33 @@ impl Scheduler {
             StopDecision::Allow => {}
         }
 
+        // Cached guards may predate a newly selected launcher or enabled keyboard.
+        // Reconfirm this user's current protection only when cached policy would allow stopping.
+        let confirmed = match backend.confirm_dynamic_protection(&dyn_prot, item.user_id) {
+            Ok(protection) => protection,
+            Err(error) => {
+                record_probe_failure(config_dir, &item, counters, logger, &error, on_state_changed);
+                return;
+            }
+        };
+        if let StopDecision::Skip(reason) = evaluate_stop_decision(
+            &item.package, &cfg_snap.config, &cfg_snap.whitelist, &cfg_snap.blacklist,
+            &confirmed, is_third_party,
+        ) {
+            counters.skipped_count.fetch_add(1, Ordering::AcqRel);
+            append_history(config_dir, now_epoch, &item.package, &item.reason, "skipped", reason.as_str());
+            on_state_changed();
+            return;
+        }
+
         // Secondary foreground confirmation via lightweight `dumpsys activity activities`
-        let fg_targets = backend.query_foreground_targets();
+        let fg_targets = match backend.query_foreground_targets() {
+            Ok(targets) => targets,
+            Err(error) => {
+                record_probe_failure(config_dir, &item, counters, logger, &error, on_state_changed);
+                return;
+            }
+        };
         if fg_targets.iter().any(|(u, p)| {
             p == &item.package && (u.is_none() || *u == Some(item.user_id))
         }) {
@@ -630,9 +652,18 @@ impl Scheduler {
             return;
         }
 
-        if cfg_snap.config.skip_active_audio
-            && backend.is_playing_audio_for_user(&item.package, item.user_id)
-        {
+        let playing_audio = if cfg_snap.config.skip_active_audio {
+            match backend.is_playing_audio_for_user(&item.package, item.user_id) {
+                Ok(playing) => playing,
+                Err(error) => {
+                    record_probe_failure(config_dir, &item, counters, logger, &error, on_state_changed);
+                    return;
+                }
+            }
+        } else {
+            false
+        };
+        if playing_audio {
             counters.skipped_count.fetch_add(1, Ordering::AcqRel);
             logger.info(&format!(
                 "Skipped {} (task #{}, user {}): active audio playback",
@@ -646,6 +677,27 @@ impl Scheduler {
                 "skipped",
                 "active-audio",
             );
+            on_state_changed();
+            return;
+        }
+
+        // Binder probes can take seconds. Revalidate cancellation and policy at the action boundary.
+        let final_reload = config_store.reload_with_logger(config_dir, false, Some(logger));
+        let current = config_store.snapshot();
+        if self.is_cancelled(&item) || sys::is_shutdown_requested() {
+            if reloaded || final_reload { on_state_changed(); }
+            return;
+        }
+        let (fg_user, fg_pkg) = counters.active_fg_target_snapshot();
+        let policy_changed = current.config != cfg_snap.config
+            || current.whitelist != cfg_snap.whitelist
+            || current.blacklist != cfg_snap.blacklist
+            || current.paused != cfg_snap.paused;
+        let foreground_now = fg_pkg == item.package && (fg_user < 0 || fg_user == item.user_id);
+        if policy_changed || current.paused || foreground_now {
+            counters.skipped_count.fetch_add(1, Ordering::AcqRel);
+            let detail = if foreground_now { "foreground" } else { "policy-changed" };
+            append_history(config_dir, now_epoch, &item.package, &item.reason, "skipped", detail);
             on_state_changed();
             return;
         }
@@ -697,6 +749,17 @@ impl Scheduler {
     }
 }
 
+fn record_probe_failure(
+    config_dir: &Path, item: &PendingStop, counters: &StopCounters, logger: &Logger,
+    error: &str, on_state_changed: &dyn Fn(),
+) {
+    counters.skipped_count.fetch_add(1, Ordering::AcqRel);
+    *counters.last_error.lock().unwrap_or_else(|e| e.into_inner()) = error.to_string();
+    logger.warn(&format!("Skipped {}: protection query unavailable: {error}", item.package));
+    append_history(config_dir, sys::unix_epoch_secs(), &item.package, &item.reason, "skipped", "protection-unavailable");
+    on_state_changed();
+}
+
 pub fn make_scheduler_arc() -> Arc<Scheduler> {
     Arc::new(Scheduler::new())
 }
@@ -713,14 +776,17 @@ mod tests {
     }
 
     impl ExecutorBackend for MockBackend {
-        fn query_foreground_packages(&self) -> HashSet<String> {
-            self.fg.iter().map(|(_, p)| p.clone()).collect()
+        fn confirm_dynamic_protection(&self, cached: &DynamicProtection, _user_id: i32) -> Result<DynamicProtection, String> {
+            Ok(cached.clone())
         }
-        fn query_foreground_targets(&self) -> HashSet<(Option<i32>, String)> {
-            self.fg.clone()
+        fn query_foreground_packages(&self) -> Result<HashSet<String>, String> {
+            Ok(self.fg.iter().map(|(_, p)| p.clone()).collect())
         }
-        fn is_playing_audio(&self, pkg: &str) -> bool {
-            self.audio.contains(pkg)
+        fn query_foreground_targets(&self) -> Result<HashSet<(Option<i32>, String)>, String> {
+            Ok(self.fg.clone())
+        }
+        fn is_playing_audio(&self, pkg: &str) -> Result<bool, String> {
+            Ok(self.audio.contains(pkg))
         }
         fn force_stop(&self, pkg: &str, user_id: i32) -> Result<(), String> {
             self.stopped
@@ -728,6 +794,132 @@ mod tests {
                 .unwrap()
                 .push((pkg.to_string(), user_id));
             Ok(())
+        }
+    }
+
+    #[test]
+    fn force_stop_always_uses_one_explicit_user_and_never_broadens_on_failure() {
+        for user in [0, 10] {
+            let mut calls = Vec::new();
+            force_stop_for_user("com.example.target", user, |args| {
+                calls.push(args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+                Ok(CmdOutput { exit_code: 0, stdout: String::new(), stderr: String::new(), stdout_truncated: false })
+            }).unwrap();
+            assert_eq!(calls, vec![vec!["force-stop".to_string(), "--user".into(), user.to_string(), "com.example.target".into()]]);
+        }
+        let mut calls = 0;
+        let failed = force_stop_for_user("com.example.target", 10, |_| {
+            calls += 1;
+            Ok(CmdOutput { exit_code: 1, stdout: String::new(), stderr: "unsupported".into(), stdout_truncated: false })
+        });
+        assert!(failed.is_err());
+        assert_eq!(calls, 1, "failure must not retry against all users");
+        assert!(force_stop_for_user("com.example.target", -1, |_| panic!("unknown user must never execute")).is_err());
+        assert!(force_stop_for_user("not a package", 0, |_| panic!("invalid target must never execute")).is_err());
+        let sched = Scheduler::new();
+        sched.schedule("com.example.target".into(), 1, -1, "removeTask".into(), Duration::ZERO);
+        assert!(sched.inner.lock().unwrap().pending.is_empty());
+    }
+
+    #[test]
+    fn audio_uid_map_preserves_shared_uid_membership_without_process_names() {
+        let map = parse_uid_to_pkg_map("com.example.one 10234 0 /data/user/0/com.example.one\ncom.example.two 10234 0 /data/user/0/com.example.two\n", false);
+        assert_eq!(map[&10234].len(), 2);
+        assert!(map[&10234].contains("com.example.one"));
+        assert!(map[&10234].contains("com.example.two"));
+        let from_pm = parse_uid_to_pkg_map("package:com.example.one uid:1010234\npackage:com.example.two uid:1010234\n", true);
+        assert_eq!(map, from_pm);
+    }
+
+    #[test]
+    fn audio_uid_cache_tracks_installs_uid_changes_and_unknown_targets() {
+        let dir = std::env::temp_dir().join(format!("sr_uid_cache_{}", sys::current_pid()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("packages.list");
+        fs::write(&source, "com.example.other 10201\n").unwrap();
+        let backend = AndroidExecutor::new();
+        let load = || Ok(parse_uid_to_pkg_map(&fs::read_to_string(&source).unwrap(), false));
+        backend.audio_uid_map_at("com.example.other", &source, load).unwrap();
+        assert!(backend.audio_uid_map_at("com.example.new", &source, load).is_err());
+        sys::atomic_write(&source, b"com.example.other 10201\ncom.example.new 10200\n", 0o600).unwrap();
+        let map = backend.audio_uid_map_at("com.example.new", &source, load).unwrap();
+        let audio = "piid: 1 u/pid:10200/777 state:started";
+        assert!(is_package_playing_audio_for_user("com.example.new", 0, audio, "", &|uid, _| {
+            map.get(&uid).filter(|packages| packages.contains("com.example.new")).map(|_| "com.example.new".into())
+        }));
+        // Replacement with the same byte length still invalidates via inode/mtime.
+        sys::atomic_write(&source, b"com.example.other 10201\ncom.example.new 10299\n", 0o600).unwrap();
+        let updated = backend.audio_uid_map_at("com.example.new", &source, load).unwrap();
+        assert!(updated[&10299].contains("com.example.new"));
+        assert!(!updated.contains_key(&10200));
+        fs::remove_file(&source).unwrap();
+        assert!(backend.audio_uid_map_at("com.example.new", &source, || Err("query unavailable".into())).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    struct InterleavedBackend<'a> {
+        hook: Box<dyn Fn() + Send + Sync + 'a>,
+        fail_foreground: bool,
+        fail_audio: bool,
+        new_ime: bool,
+        stopped: AtomicU64,
+    }
+
+    impl ExecutorBackend for InterleavedBackend<'_> {
+        fn confirm_dynamic_protection(&self, cached: &DynamicProtection, _user_id: i32) -> Result<DynamicProtection, String> {
+            let mut current = cached.clone();
+            if self.new_ime { current.active_imes.insert("com.example.target".into()); }
+            Ok(current)
+        }
+        fn query_foreground_packages(&self) -> Result<HashSet<String>, String> {
+            if self.fail_foreground { Err("foreground unavailable".into()) } else { Ok(HashSet::new()) }
+        }
+        fn is_playing_audio(&self, _pkg: &str) -> Result<bool, String> {
+            (self.hook)();
+            if self.fail_audio { Err("audio unavailable".into()) } else { Ok(false) }
+        }
+        fn force_stop(&self, _pkg: &str, _user_id: i32) -> Result<(), String> {
+            self.stopped.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn slow_probes_cannot_override_cancellation_pause_or_new_policy() {
+        for action in ["cancel", "pause", "whitelist", "foreground", "fail-foreground", "fail-audio", "new-ime", "unchanged"] {
+            let dir = std::env::temp_dir().join(format!("sr_interleave_{}_{}", sys::current_pid(), action));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("config.conf"), "MODE=blacklist\nALLOW_SYSTEM_APPS=true\nSKIP_ACTIVE_AUDIO=true\n").unwrap();
+            fs::write(dir.join("blacklist.txt"), "com.example.target\n").unwrap();
+            let cfg = ConfigStore::load_from_dir(&dir);
+            let guard = GuardState::new_preloaded_for_test(&["com.example.target"]);
+            let counters = StopCounters::new();
+            let logger = Logger::new(&dir, crate::config::LogLevel::Debug);
+            let sched = Scheduler::new();
+            sched.schedule("com.example.target".into(), 1, 0, "removeTask".into(), Duration::ZERO);
+            let item = sched.inner.lock().unwrap().pending.remove(&(0, "com.example.target".into())).unwrap();
+            sched.inner.lock().unwrap().in_flight = Some((0, "com.example.target".into()));
+            let backend = InterleavedBackend {
+                hook: Box::new(|| match action {
+                    "cancel" => sched.cancel_package_user(0, "com.example.target"),
+                    "pause" => fs::write(dir.join("paused"), "1\n").unwrap(),
+                    "whitelist" => {
+                        fs::write(dir.join("config.conf"), "MODE=whitelist\nSKIP_ACTIVE_AUDIO=true\n").unwrap();
+                        fs::write(dir.join("whitelist.txt"), "com.example.target\n").unwrap();
+                    }
+                    "foreground" => { counters.set_active_fg_user(0, "com.example.target"); }
+                    _ => {}
+                }),
+                fail_foreground: action == "fail-foreground",
+                fail_audio: action == "fail-audio",
+                new_ime: action == "new-ime",
+                stopped: AtomicU64::new(0),
+            };
+            sched.process_due_item(item, &dir, &cfg, &guard, &counters, &logger, &backend, &|| {});
+            assert_eq!(backend.stopped.load(Ordering::Relaxed), u64::from(action == "unchanged"), "action={action}");
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 

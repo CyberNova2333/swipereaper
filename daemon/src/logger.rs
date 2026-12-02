@@ -63,7 +63,9 @@ impl Logger {
         let formatted = format!("[{ts}] [{tag}] {clean}\n");
 
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _io_flock = sys::acquire_advisory_flock_blocking(&self.io_lock_path).ok();
+        let Ok(_io_flock) = sys::acquire_advisory_flock_blocking(&self.io_lock_path) else {
+            return;
+        };
         let _ = rotate_log_if_needed(&self.log_path, MAX_LOG_BYTES, KEEP_LOG_BYTES_ON_TRIM);
         if let Ok(mut file) = sys::open_append_nofollow(&self.log_path, 0o600) {
             let _ = file.write_all(formatted.as_bytes());
@@ -134,7 +136,9 @@ pub fn append_history(
     );
 
     let _guard = HISTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _io_flock = sys::acquire_advisory_flock_blocking(&io_lock_path).ok();
+    let Ok(_io_flock) = sys::acquire_advisory_flock_blocking(&io_lock_path) else {
+        return;
+    };
 
     let meta_opt = fs::symlink_metadata(&hist_path).ok();
     let cur_len = meta_opt.as_ref().map(|m| m.len()).unwrap_or(0);
@@ -288,6 +292,21 @@ mod tests {
         assert!(after.len() <= 1024);
         assert!(after.starts_with("[2026-12-02"));
         assert!(after.contains("line 0999"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_shared_lock_never_writes_logs_or_history() {
+        let dir = std::env::temp_dir().join(format!("sr_log_lock_failure_{}", sys::current_pid()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir(dir.join("io.lock")).unwrap();
+        fs::write(dir.join("swipereaper.log"), "keep log\n").unwrap();
+        fs::write(dir.join("history.tsv"), "keep history\n").unwrap();
+        Logger::new(&dir, LogLevel::Info).info("must not write without lock");
+        append_history(&dir, 1, "com.example.target", "removeTask", "stopped", "ok");
+        assert_eq!(fs::read_to_string(dir.join("swipereaper.log")).unwrap(), "keep log\n");
+        assert_eq!(fs::read_to_string(dir.join("history.tsv")).unwrap(), "keep history\n");
         let _ = fs::remove_dir_all(&dir);
     }
 

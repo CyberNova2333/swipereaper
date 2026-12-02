@@ -79,11 +79,27 @@ impl TaskMap {
                 task_id,
                 package,
                 component,
-                user_id: user_id.max(0),
+                user_id,
                 last_seen_seq: seq,
             },
         );
         self.record_lru(task_id, seq);
+    }
+
+    pub fn begin_task(&mut self, task_id: i32, user_id: i32) {
+        self.remove(task_id);
+        self.upsert(task_id, String::new(), String::new(), user_id);
+    }
+
+    /// Bind only a newly observed task's first activity. Later activities may be
+    /// supplied by another application and must not change the Recents owner.
+    pub fn bind_activity(&mut self, task_id: i32, package: String, component: String, user_id: i32) {
+        let Some(entry) = self.entries.get(&task_id) else { return };
+        if entry.package.is_empty() {
+            self.upsert(task_id, package, component, user_id);
+        } else {
+            self.touch(task_id, user_id);
+        }
     }
 
     pub fn touch(&mut self, task_id: i32, user_id: i32) {
@@ -91,7 +107,7 @@ impl TaskMap {
         let seq = self.seq;
         if let Some(existing) = self.entries.get_mut(&task_id) {
             existing.last_seen_seq = seq;
-            if user_id >= 0 {
+            if existing.user_id < 0 && user_id >= 0 {
                 existing.user_id = user_id;
             }
             self.record_lru(task_id, seq);
@@ -119,7 +135,11 @@ impl TaskMap {
     }
 
     pub fn seed_from_entries(&mut self, entries: Vec<RecentTaskEntry>) {
-        for item in entries {
+        // A complete snapshot replaces stale entries. dumpsys emits newest first,
+        // so insert in reverse order to retain the newest tasks at the capacity limit.
+        self.entries.clear();
+        self.lru_queue.clear();
+        for item in entries.into_iter().rev() {
             self.upsert(item.task_id, item.package, item.component, item.user_id);
         }
     }
@@ -181,5 +201,40 @@ mod tests {
         map.upsert(33, "com.pkg.a33".into(), "com.pkg.a33/.Main".into(), 0);
         assert!(map.get(1).is_some(), "touched package entry should stay");
         assert!(map.get(2).is_none());
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn task_owner_survives_cross_package_activity_and_unknown_user() {
+        let mut map = TaskMap::new(32);
+        map.begin_task(142, -1);
+        map.bind_activity(142, "com.example.owner".into(), "com.example.owner/.Main".into(), 10);
+        map.bind_activity(142, "com.example.viewer".into(), "com.example.viewer/.Document".into(), 10);
+        let entry = map.get(142).unwrap();
+        assert_eq!(entry.package, "com.example.owner");
+        assert_eq!(entry.user_id, 10);
+        map.bind_activity(200, "com.example.viewer".into(), "com.example.viewer/.Document".into(), 0);
+        assert!(map.get(200).is_none(), "an activity alone does not establish a missing task owner");
+        map.begin_task(143, -1);
+        assert_eq!(map.get(143).unwrap().user_id, -1);
+    }
+
+    #[test]
+    fn recents_snapshot_discards_stale_and_retains_newest_tasks() {
+        let mut map = TaskMap::new(32);
+        map.upsert(999, "com.stale.app".into(), "com.stale.app/.Main".into(), 0);
+        let entries = (0..40).map(|i| RecentTaskEntry {
+            task_id: i, user_id: 10, package: format!("com.example.app{i}"), component: format!("com.example.app{i}/.Main")
+        }).collect();
+        map.seed_from_entries(entries);
+        assert!(map.get(999).is_none());
+        assert_eq!(map.len(), 32);
+        assert!(map.get(0).is_some());
+        assert!(map.get(31).is_some());
+        assert!(map.get(39).is_none());
     }
 }

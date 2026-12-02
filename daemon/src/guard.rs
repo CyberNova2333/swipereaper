@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{is_valid_package_name, Config, WorkMode};
 use crate::events::extract_package_from_component;
-use crate::sys::run_command_timeout;
+use crate::sys::run_command_complete;
 
 const CORE_PROTECTED_EXACT: &[&str] = &[
     "android",
@@ -54,6 +54,7 @@ pub enum SkipReason {
     Whitelisted,
     NotBlacklisted,
     SystemAppProtected,
+    ProtectionUnavailable,
 }
 
 impl SkipReason {
@@ -65,6 +66,7 @@ impl SkipReason {
             SkipReason::Whitelisted => "whitelisted",
             SkipReason::NotBlacklisted => "not-blacklisted",
             SkipReason::SystemAppProtected => "system-app-protected",
+            SkipReason::ProtectionUnavailable => "protection-unavailable",
         }
     }
 }
@@ -77,6 +79,7 @@ pub enum StopDecision {
 
 #[derive(Debug, Clone, Default)]
 pub struct DynamicProtection {
+    pub validated: bool,
     pub default_launcher: Option<String>,
     pub other_launchers: HashSet<String>,
     pub active_imes: HashSet<String>,
@@ -108,6 +111,10 @@ pub fn evaluate_stop_decision(
     }
     if dynamic.active_imes.contains(pkg) {
         return StopDecision::Skip(SkipReason::ActiveIme);
+    }
+
+    if !dynamic.validated {
+        return StopDecision::Skip(SkipReason::ProtectionUnavailable);
     }
 
     match config.mode {
@@ -201,9 +208,6 @@ pub fn parse_pm_list_users(output: &str) -> Vec<i32> {
             }
         }
     }
-    if users.is_empty() {
-        users.push(0);
-    }
     users
 }
 
@@ -230,6 +234,7 @@ struct DynamicCacheInner {
 }
 
 struct ThirdPartyCacheInner {
+    last_attempt_at: Option<Instant>,
     by_user: HashMap<i32, HashSet<String>>,
     any_user: HashSet<String>,
     refreshed_at: Option<Instant>,
@@ -251,6 +256,7 @@ impl GuardState {
                 last_attempt_at: None,
             }),
             third_party: RwLock::new(ThirdPartyCacheInner {
+                last_attempt_at: None,
                 by_user: HashMap::new(),
                 any_user: HashSet::new(),
                 refreshed_at: None,
@@ -272,11 +278,12 @@ impl GuardState {
         by_user.insert(10, set.clone());
         Self {
             dynamic: RwLock::new(DynamicCacheInner {
-                data: DynamicProtection::default(),
+                data: DynamicProtection { validated: true, ..DynamicProtection::default() },
                 refreshed_at: Some(now),
                 last_attempt_at: Some(now),
             }),
             third_party: RwLock::new(ThirdPartyCacheInner {
+                last_attempt_at: Some(now),
                 by_user,
                 any_user: set,
                 refreshed_at: Some(now),
@@ -306,7 +313,7 @@ impl GuardState {
                 return false;
             }
         }
-        inner
+        !inner.data.validated || inner
             .refreshed_at
             .map(|t| t.elapsed() >= max_age)
             .unwrap_or(true)
@@ -327,34 +334,42 @@ impl GuardState {
             }
         }
 
-        let users = query_user_ids();
-        let (default_launcher, other_launchers) = query_launchers_for_users(&users);
-        let imes = query_active_imes_for_users(&users);
-        let managers = query_protected_managers();
-        let now = Instant::now();
-
+        let result = query_user_ids().and_then(|users| {
+            let (default_launcher, other_launchers) = query_launchers_for_users(&users)?;
+            let active_imes = query_active_imes_for_users(&users)?;
+            let protected_managers = query_protected_managers()?;
+            Ok(DynamicProtection {
+                validated: true,
+                default_launcher,
+                other_launchers,
+                active_imes,
+                protected_managers,
+            })
+        });
         let mut guard = self.dynamic.write().unwrap_or_else(|e| e.into_inner());
-        guard.last_attempt_at = Some(now);
-        if let Some(ref l) = default_launcher {
-            guard.data.default_launcher = Some(l.clone());
-        }
-        if !other_launchers.is_empty() {
-            guard.data.other_launchers = other_launchers;
-        }
-        if !imes.is_empty() {
-            guard.data.active_imes = imes;
-        }
-        if !managers.is_empty() {
-            guard.data.protected_managers = managers;
-        }
-        // Only mark fully refreshed when both primary launcher and IMEs resolved;
-        // transient boot timeouts retry after 5s instead of poisoning cache for max_age.
-        if default_launcher.is_some() && !guard.data.active_imes.is_empty() {
-            guard.refreshed_at = Some(now);
+        Self::apply_dynamic_refresh(&mut guard, result);
+    }
+
+    fn apply_dynamic_refresh(inner: &mut DynamicCacheInner, result: Result<DynamicProtection, String>) {
+        let now = Instant::now();
+        inner.last_attempt_at = Some(now);
+        match result {
+            Ok(data) => {
+                inner.data = data;
+                inner.refreshed_at = Some(now);
+            }
+            Err(_) => {
+                // Keep all known protections on partial failure, and fail closed
+                // for anything whose current launcher/IME status is unverified.
+                inner.data.validated = false;
+            }
         }
     }
 
     fn third_party_needs_refresh(inner: &ThirdPartyCacheInner, max_age: Duration) -> bool {
+        if inner.last_attempt_at.map(|t| t.elapsed() < Duration::from_secs(5)).unwrap_or(false) {
+            return false;
+        }
         inner
             .refreshed_at
             .map(|t| t.elapsed() >= max_age)
@@ -375,8 +390,10 @@ impl GuardState {
                 return;
             }
         }
-        if let Some((by_user, any_user)) = query_third_party_packages_multiuser() {
-            let mut guard = self.third_party.write().unwrap_or_else(|e| e.into_inner());
+        let result = query_third_party_packages_multiuser();
+        let mut guard = self.third_party.write().unwrap_or_else(|e| e.into_inner());
+        guard.last_attempt_at = Some(Instant::now());
+        if let Some((by_user, any_user)) = result {
             guard.by_user = by_user;
             guard.any_user = any_user;
             guard.refreshed_at = Some(Instant::now());
@@ -394,8 +411,9 @@ impl GuardState {
         self.refresh_third_party_if_stale(Duration::from_secs(120));
         {
             let guard = self.third_party.read().unwrap_or_else(|e| e.into_inner());
+            let fresh = guard.refreshed_at.map(|t| t.elapsed() < Duration::from_secs(120)).unwrap_or(false);
             if user_id >= 0 {
-                if guard
+                if fresh && guard
                     .by_user
                     .get(&user_id)
                     .map(|set| set.contains(pkg))
@@ -403,7 +421,7 @@ impl GuardState {
                 {
                     return true;
                 }
-            } else if guard.any_user.contains(pkg) {
+            } else if fresh && guard.any_user.contains(pkg) {
                 return true;
             }
             if let Some(miss_at) = guard.negative_miss_at.get(&(user_id, pkg.to_string())) {
@@ -416,8 +434,9 @@ impl GuardState {
         self.refresh_third_party_if_stale(Duration::from_secs(30));
         {
             let guard = self.third_party.read().unwrap_or_else(|e| e.into_inner());
+            let fresh = guard.refreshed_at.map(|t| t.elapsed() < Duration::from_secs(120)).unwrap_or(false);
             if user_id >= 0 {
-                if guard
+                if fresh && guard
                     .by_user
                     .get(&user_id)
                     .map(|set| set.contains(pkg))
@@ -425,7 +444,7 @@ impl GuardState {
                 {
                     return true;
                 }
-            } else if guard.any_user.contains(pkg) {
+            } else if fresh && guard.any_user.contains(pkg) {
                 return true;
             }
         }
@@ -458,188 +477,170 @@ impl GuardState {
     }
 }
 
-fn query_user_ids() -> Vec<i32> {
-    match run_command_timeout("/system/bin/pm", &["list", "users"], Duration::from_secs(2), 16 * 1024) {
-        Ok(out) if out.exit_code == 0 || !out.stdout.trim().is_empty() => {
-            parse_pm_list_users(&out.stdout)
-        }
-        _ => vec![0],
-    }
+/// Recheck the target user's dynamic protections at the action boundary.
+/// Cached data remains useful for other users, but cannot authorize an action
+/// after a launcher/IME change that occurred within its refresh interval.
+pub fn confirm_dynamic_protection_for_user(
+    cached: &DynamicProtection,
+    user_id: i32,
+) -> Result<DynamicProtection, String> {
+    confirm_dynamic_protection_with_queries(
+        cached,
+        user_id,
+        query_default_launcher_for_user,
+        |user| query_active_imes_for_users(&[user]),
+        query_protected_managers,
+    )
 }
 
-fn query_default_launcher_for_user(user_id: i32) -> Option<String> {
-    let user_str = user_id.to_string();
-    let args: Vec<&str> = if user_id > 0 {
-        vec![
-            "package",
-            "resolve-activity",
-            "--brief",
-            "--user",
-            &user_str,
-            "-c",
-            "android.intent.category.HOME",
-            "-a",
-            "android.intent.action.MAIN",
-        ]
-    } else {
-        vec![
-            "package",
-            "resolve-activity",
-            "--brief",
-            "-c",
-            "android.intent.category.HOME",
-            "-a",
-            "android.intent.action.MAIN",
-        ]
-    };
-    if let Ok(out) = run_command_timeout("/system/bin/cmd", &args, Duration::from_secs(3), 8192) {
-        if let Some(pkg) = parse_resolved_launcher(&out.stdout) {
-            return Some(pkg);
-        }
+fn confirm_dynamic_protection_with_queries<L, I, M>(
+    cached: &DynamicProtection,
+    user_id: i32,
+    launcher_query: L,
+    ime_query: I,
+    manager_query: M,
+) -> Result<DynamicProtection, String>
+where
+    L: FnOnce(i32) -> Result<Option<String>, String>,
+    I: FnOnce(i32) -> Result<HashSet<String>, String>,
+    M: FnOnce() -> Result<HashSet<String>, String>,
+{
+    if user_id < 0 || !cached.validated {
+        return Err("dynamic protection identity or cache is unverified".into());
     }
-    if user_id == 0 {
-        if let Ok(out) = run_command_timeout(
-            "/system/bin/cmd",
-            &["shortcut", "get-default-launcher"],
-            Duration::from_secs(3),
-            4096,
-        ) {
-            if let Some(pkg) = parse_resolved_launcher(&out.stdout) {
-                return Some(pkg);
+    let launcher = launcher_query(user_id)?;
+    let imes = ime_query(user_id)?;
+    let managers = manager_query()?;
+    let mut confirmed = cached.clone();
+    if let Some(launcher) = launcher {
+        if user_id == 0 {
+            if let Some(previous) = confirmed.default_launcher.replace(launcher) {
+                confirmed.other_launchers.insert(previous);
             }
+        } else {
+            confirmed.other_launchers.insert(launcher);
         }
     }
-    None
+    confirmed.active_imes.extend(imes);
+    confirmed.protected_managers.extend(managers);
+    Ok(confirmed)
 }
 
-fn query_launchers_for_users(users: &[i32]) -> (Option<String>, HashSet<String>) {
+fn query_user_ids() -> Result<Vec<i32>, String> {
+    let out = run_command_complete("/system/bin/pm", &["list", "users"], Duration::from_secs(2), 16 * 1024)?;
+    let users = parse_pm_list_users(&out.stdout);
+    if users.is_empty() {
+        Err("no Android users found in successful pm response".into())
+    } else {
+        Ok(users)
+    }
+}
+
+fn parse_launcher_query(output: &str) -> Result<Option<String>, String> {
+    if let Some(pkg) = parse_resolved_launcher(output) {
+        return Ok(Some(pkg));
+    }
+    let trimmed = output.trim();
+    if trimmed == "null" || trimmed.contains("No activity found")
+        || trimmed.contains("No activities found") || trimmed.contains("ResolverActivity")
+        || trimmed.contains("FallbackHome") {
+        return Ok(None);
+    }
+    Err("unrecognized launcher query output".into())
+}
+
+fn query_default_launcher_for_user(user_id: i32) -> Result<Option<String>, String> {
+    let user_str = user_id.to_string();
+    let result = run_command_complete(
+        "/system/bin/cmd",
+        &["package", "resolve-activity", "--brief", "--user", &user_str,
+          "-c", "android.intent.category.HOME", "-a", "android.intent.action.MAIN"],
+        Duration::from_secs(3), 8192,
+    ).and_then(|out| parse_launcher_query(&out.stdout));
+    if result.is_ok() || user_id != 0 {
+        return result;
+    }
+    let out = run_command_complete(
+        "/system/bin/cmd", &["shortcut", "get-default-launcher", "--user", "0"],
+        Duration::from_secs(3), 4096,
+    )?;
+    parse_launcher_query(&out.stdout)
+}
+
+fn query_launchers_for_users(users: &[i32]) -> Result<(Option<String>, HashSet<String>), String> {
     let mut primary = None;
     let mut others = HashSet::new();
     for &uid in users {
-        if let Some(pkg) = query_default_launcher_for_user(uid) {
-            if uid == 0 && primary.is_none() {
+        if let Some(pkg) = query_default_launcher_for_user(uid)? {
+            if uid == 0 {
                 primary = Some(pkg);
             } else {
                 others.insert(pkg);
             }
         }
     }
-    if primary.is_none() {
-        primary = query_default_launcher_for_user(0);
-    }
-    (primary, others)
+    Ok((primary, others))
 }
 
-fn query_active_imes_for_users(users: &[i32]) -> HashSet<String> {
+fn query_active_imes_for_users(users: &[i32]) -> Result<HashSet<String>, String> {
     let mut combined = HashSet::new();
     for &uid in users {
         let user_str = uid.to_string();
-        let def_out = if uid > 0 {
-            run_command_timeout(
-                "/system/bin/settings",
-                &["--user", &user_str, "get", "secure", "default_input_method"],
-                Duration::from_secs(2),
-                2048,
-            )
-        } else {
-            run_command_timeout(
-                "/system/bin/settings",
-                &["get", "secure", "default_input_method"],
-                Duration::from_secs(2),
-                2048,
-            )
-        }
-        .map(|o| o.stdout)
-        .unwrap_or_default();
-
-        let enabled_out = if uid > 0 {
-            run_command_timeout(
-                "/system/bin/settings",
-                &["--user", &user_str, "get", "secure", "enabled_input_methods"],
-                Duration::from_secs(2),
-                4096,
-            )
-        } else {
-            run_command_timeout(
-                "/system/bin/settings",
-                &["get", "secure", "enabled_input_methods"],
-                Duration::from_secs(2),
-                4096,
-            )
-        }
-        .map(|o| o.stdout)
-        .unwrap_or_default();
-
-        combined.extend(parse_ime_packages(&def_out, &enabled_out));
+        let default_ime = run_command_complete(
+            "/system/bin/settings", &["--user", &user_str, "get", "secure", "default_input_method"],
+            Duration::from_secs(2), 2048,
+        )?;
+        let enabled_imes = run_command_complete(
+            "/system/bin/settings", &["--user", &user_str, "get", "secure", "enabled_input_methods"],
+            Duration::from_secs(2), 4096,
+        )?;
+        combined.extend(parse_ime_packages(&default_ime.stdout, &enabled_imes.stdout));
     }
-    combined
+    Ok(combined)
 }
 
-fn query_protected_managers() -> HashSet<String> {
-    let mut managers = HashSet::new();
-    let magisk_bins = [
-        "/system/bin/magisk",
-        "/sbin/magisk",
-        "/debug_ramdisk/magisk",
-        "/data/adb/magisk/magisk64",
-        "/data/adb/magisk/magisk32",
-    ];
-    for bin in magisk_bins {
-        if Path::new(bin).exists() {
-            if let Ok(out) = run_command_timeout(
-                bin,
-                &["--sqlite", "SELECT value FROM strings WHERE key='requester'"],
-                Duration::from_secs(2),
-                4096,
-            ) {
-                managers.extend(parse_magisk_requester_output(&out.stdout));
-            }
-            break;
+fn query_protected_managers() -> Result<HashSet<String>, String> {
+    let mut last_error = None;
+    for bin in ["/system/bin/magisk", "/sbin/magisk", "/debug_ramdisk/magisk",
+                "/data/adb/magisk/magisk64", "/data/adb/magisk/magisk32"] {
+        if !Path::new(bin).exists() {
+            continue;
+        }
+        match run_command_complete(
+            bin, &["--sqlite", "SELECT value FROM strings WHERE key='requester'"],
+            Duration::from_secs(2), 4096,
+        ) {
+            Ok(out) => return Ok(parse_magisk_requester_output(&out.stdout)),
+            Err(err) => last_error = Some(err),
         }
     }
-    managers
+    match last_error {
+        Some(err) => Err(err),
+        // KernelSU/APatch legitimately do not install a Magisk executable.
+        None => Ok(HashSet::new()),
+    }
 }
 
 fn query_third_party_packages_multiuser() -> Option<(HashMap<i32, HashSet<String>>, HashSet<String>)> {
-    let users = query_user_ids();
+    let users = query_user_ids().ok()?;
     let mut by_user: HashMap<i32, HashSet<String>> = HashMap::new();
     let mut any_user: HashSet<String> = HashSet::new();
-    let mut any_ok = false;
 
     for uid in users {
         let user_str = uid.to_string();
-        let res = run_command_timeout(
+        let res = run_command_complete(
             "/system/bin/pm",
             &["list", "packages", "-3", "--user", &user_str],
             Duration::from_secs(6),
             1024 * 1024,
         );
-        let out = match res {
-            Ok(o) if o.exit_code == 0 || !o.stdout.trim().is_empty() => o,
-            _ if uid == 0 => {
-                match run_command_timeout(
-                    "/system/bin/pm",
-                    &["list", "packages", "-3"],
-                    Duration::from_secs(6),
-                    1024 * 1024,
-                ) {
-                    Ok(o) if o.exit_code == 0 || !o.stdout.trim().is_empty() => o,
-                    _ => continue,
-                }
-            }
-            _ => continue,
-        };
+        let out = res.ok()?;
         let pkgs = parse_pm_list_packages(&out.stdout);
         any_user.extend(pkgs.iter().cloned());
         by_user.insert(uid, pkgs);
-        any_ok = true;
     }
 
-    if any_ok {
-        Some((by_user, any_user))
-    } else {
-        None
-    }
+    Some((by_user, any_user))
 }
 
 fn query_single_package_third_party(pkg: &str, user_id: i32) -> Option<bool> {
@@ -649,10 +650,7 @@ fn query_single_package_third_party(pkg: &str, user_id: i32) -> Option<bool> {
     } else {
         vec!["list", "packages", "-3", pkg]
     };
-    let out = run_command_timeout("/system/bin/pm", &args, Duration::from_secs(2), 8192).ok()?;
-    if out.exit_code != 0 && out.stdout.trim().is_empty() {
-        return None;
-    }
+    let out = run_command_complete("/system/bin/pm", &args, Duration::from_secs(2), 8192).ok()?;
     let parsed = parse_pm_list_packages(&out.stdout);
     Some(parsed.contains(pkg))
 }
@@ -684,7 +682,7 @@ mod tests {
         let mut bl = HashSet::new();
         bl.insert("com.vendor.bloat".to_string());
 
-        let mut dyn_prot = DynamicProtection::default();
+        let mut dyn_prot = DynamicProtection { validated: true, ..DynamicProtection::default() };
         dyn_prot.default_launcher = Some("com.android.launcher3".to_string());
         dyn_prot
             .other_launchers
@@ -803,5 +801,78 @@ mod tests {
 
         let hidden = parse_magisk_requester_output("value=com.xyz.hidden_stub\n");
         assert!(hidden.contains("com.xyz.hidden_stub"));
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn protection_unknown_fails_closed_and_partial_failure_preserves_all_known_guards() {
+        let now = Instant::now();
+        let mut data = DynamicProtection { validated: true, ..DynamicProtection::default() };
+        data.default_launcher = Some("com.owner.launcher".into());
+        data.other_launchers.insert("com.work.launcher".into());
+        data.active_imes.insert("com.work.keyboard".into());
+        let mut inner = DynamicCacheInner { data, refreshed_at: Some(now), last_attempt_at: Some(now) };
+        GuardState::apply_dynamic_refresh(&mut inner, Err("one user query failed".into()));
+        assert!(!inner.data.validated);
+        assert!(inner.data.other_launchers.contains("com.work.launcher"));
+        assert!(inner.data.active_imes.contains("com.work.keyboard"));
+        assert_eq!(evaluate_stop_decision("com.example.app", &Config::default(), &HashSet::new(), &HashSet::new(), &inner.data, true), StopDecision::Skip(SkipReason::ProtectionUnavailable));
+        assert_eq!(evaluate_stop_decision("com.work.keyboard", &Config::default(), &HashSet::new(), &HashSet::new(), &inner.data, true), StopDecision::Skip(SkipReason::ActiveIme));
+        GuardState::apply_dynamic_refresh(&mut inner, Ok(DynamicProtection { validated: true, ..DynamicProtection::default() }));
+        assert!(inner.data.validated);
+        assert!(inner.data.other_launchers.is_empty());
+    }
+
+    #[test]
+    fn action_boundary_queries_protect_new_launcher_ime_and_manager_without_losing_old_guards() {
+        let mut cached = DynamicProtection { validated: true, ..DynamicProtection::default() };
+        cached.default_launcher = Some("com.old.launcher".into());
+        cached.other_launchers.insert("com.other.user.launcher".into());
+        cached.active_imes.insert("com.old.keyboard".into());
+        let confirmed = confirm_dynamic_protection_with_queries(
+            &cached, 0,
+            |user| { assert_eq!(user, 0); Ok(Some("com.new.launcher".into())) },
+            |user| { assert_eq!(user, 0); Ok(HashSet::from(["com.new.keyboard".into()])) },
+            || Ok(HashSet::from(["com.new.manager".into()])),
+        ).unwrap();
+        assert_eq!(confirmed.default_launcher.as_deref(), Some("com.new.launcher"));
+        assert!(confirmed.other_launchers.contains("com.old.launcher"));
+        assert!(confirmed.other_launchers.contains("com.other.user.launcher"));
+        assert!(confirmed.active_imes.contains("com.old.keyboard"));
+        for pkg in ["com.new.launcher", "com.new.keyboard", "com.new.manager"] {
+            assert_ne!(evaluate_stop_decision(pkg, &Config::default(), &HashSet::new(), &HashSet::new(), &confirmed, true), StopDecision::Allow);
+        }
+        let work_user = confirm_dynamic_protection_with_queries(
+            &cached, 10,
+            |user| { assert_eq!(user, 10); Ok(Some("com.new.work.launcher".into())) },
+            |user| { assert_eq!(user, 10); Ok(HashSet::new()) },
+            || Ok(HashSet::new()),
+        ).unwrap();
+        assert_eq!(work_user.default_launcher, cached.default_launcher);
+        assert!(work_user.other_launchers.contains("com.new.work.launcher"));
+    }
+
+    #[test]
+    fn action_boundary_partial_query_failure_cannot_confirm_protection() {
+        let cached = DynamicProtection { validated: true, ..DynamicProtection::default() };
+        assert!(confirm_dynamic_protection_with_queries(&cached, 10,
+            |_| Err("launcher timeout".into()), |_| Ok(HashSet::new()), || Ok(HashSet::new())).is_err());
+        assert!(confirm_dynamic_protection_with_queries(&cached, 10,
+            |_| Ok(None), |_| Err("IME timeout".into()), || Ok(HashSet::new())).is_err());
+        assert!(confirm_dynamic_protection_with_queries(&cached, 10,
+            |_| Ok(None), |_| Ok(HashSet::new()), || Err("manager timeout".into())).is_err());
+        assert!(confirm_dynamic_protection_with_queries(&cached, -1,
+            |_| panic!("unknown user must not be queried"), |_| Ok(HashSet::new()), || Ok(HashSet::new())).is_err());
+    }
+
+    #[test]
+    fn launcher_absence_is_distinct_from_failed_or_unrecognized_output() {
+        assert_eq!(parse_launcher_query("No activity found\n").unwrap(), None);
+        assert!(parse_launcher_query("Error: service not ready\n").is_err());
+        assert!(parse_pm_list_users("Error: service unavailable").is_empty());
     }
 }

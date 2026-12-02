@@ -8,9 +8,9 @@
   - 受影响版本、Root 框架（Magisk / KernelSU / APatch）及 Android/ROM 版本；
   - 脱敏的 `logcat -b events -v threadtime,uid` / `dumpsys` 片段、最小复现步骤与预期防护边界；
   - 切勿在公开 Issue 或讨论中提交个人隐私数据、完整设备序列号、密钥或凭据。
-- 请通过上游 GitHub 仓库 <https://github.com/CyberNova2333/swipereaper> 联系维护者。本仓库当前未启用专用加密私密通道，普通公开 Issue 不具备保密性，请勿公开未修复的高危利用细节。
+- 请通过本仓库已启用的 [GitHub 私密漏洞报告](https://github.com/CyberNova2333/swipereaper/security/advisories/new) 联系维护者。普通公开 Issue 不具备保密性，请勿公开未修复的高危利用细节。
 
 ## 安全边界说明 / Security Boundaries
 
-- `daemon/src/events.rs` 与 `daemon/src/logcat.rs` 依赖 Android `logcat -b events -v threadtime,uid` 校验事件发送方 UID (`1000`/`system`)；在不支持 `-v uid` 的极少数旧版或定制 ROM 降级分支上，可信度边界受限于宿主 `logcat` 实现。
+- `daemon/src/events.rs` 与 `daemon/src/logcat.rs` 依赖 Android `logcat -b events -v threadtime,uid` 校验事件发送方 UID (`1000`/`system`)；不支持 UID 输出时保持鉴权要求，不降级接受无身份事件。保护查询失败或输出不完整时停止放行；所有强停限定明确 Android 用户，未知用户不调度。
 - 本项目仅对本地真实运行与显式验证过的测试路径承担边界声明；未实机验证的第三方 OEM 专属 ROM 行为不作隐含兼容保证。

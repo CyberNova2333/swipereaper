@@ -73,32 +73,11 @@ pub fn extract_package_from_component(raw: &str) -> Option<String> {
     }
 }
 
-/// Extracts a package name from `A=` / `affinity=` values, tolerating `:process` suffixes.
-fn extract_package_from_affinity(raw: &str) -> Option<String> {
-    let mut s = raw
-        .trim()
-        .trim_matches(|c| c == '"' || c == '\'' || c == '{' || c == '}');
-    if s.is_empty() || s.eq_ignore_ascii_case("null") {
-        return None;
-    }
-    if let Some((left, right)) = s.split_once(':') {
-        if !left.is_empty() && left.chars().all(|c| c.is_ascii_digit()) {
-            s = right;
-        }
-    }
-    let before_slash = s.split('/').next().unwrap_or("").trim();
-    let pkg = before_slash.split(':').next().unwrap_or("").trim();
-    if is_valid_package_name(pkg) {
-        Some(pkg.to_string())
-    } else {
-        None
-    }
-}
-
 fn is_watched_tag(tag: &str) -> bool {
     matches!(
         tag,
         "wm_task_created"
+            | "wm_create_task"
             | "am_create_task"
             | "wm_create_activity"
             | "am_create_activity"
@@ -195,7 +174,8 @@ fn parse_tag_and_payload(line: &str) -> Option<(&str, &str, ParsedEventMeta)> {
     };
 
     // `-v threadtime,uid`: [MM-DD, HH:MM:SS.mmm, UID, PID, TID, PRIO, TAG] (7+ tokens)
-    let trusted_system_uid = count >= 7
+    let trusted_system_uid = count == 7
+        && timestamp.is_some()
         && hdr_tokens[3].bytes().all(|b| b.is_ascii_digit())
         && hdr_tokens[4].bytes().all(|b| b.is_ascii_digit())
         && matches!(hdr_tokens[5], "V" | "D" | "I" | "W" | "E" | "F" | "S")
@@ -247,7 +227,7 @@ pub fn parse_event_line_with_meta(line: &str) -> Option<(AndroidEvent, ParsedEve
                 user_id: -1,
             })
         }
-        "am_create_task" => {
+        "wm_create_task" | "am_create_task" => {
             if args.len() >= 2 {
                 let user_id = args[0]
                     .parse::<i32>()
@@ -354,16 +334,10 @@ pub fn parse_event_line_with_meta(line: &str) -> Option<(AndroidEvent, ParsedEve
                 .find(|(_, a)| !a.is_empty() && !a.bytes().all(|b| b.is_ascii_digit()))
                 .map(|(idx, _)| idx);
 
-            // Only parse args[2] as user_id in 4+ field format [taskId, hash/root, userId, reason...]
-            // so 3-arg [taskId, rootTaskId, reason] does not misinterpret rootTaskId as user_id.
-            let user_id = if args.len() >= 4 && reason_start.map(|i| i >= 3).unwrap_or(true) {
-                args[2]
-                    .parse::<i32>()
-                    .ok()
-                    .filter(|&u| (0..100_000).contains(&u))
-            } else {
-                None
-            };
+            // AOSP uses [taskId, rootTaskId, displayId, reason]. A display is not
+            // an Android user. Only the separately tracked task owner establishes
+            // the user for removal; never infer it from numeric removal metadata.
+            let user_id = None;
 
             let (reason, has_reason) = if let Some(idx) = reason_start {
                 (args[idx..].join(","), true)
@@ -451,203 +425,132 @@ pub fn is_user_task_removal_reason(reason: &str, has_reason: bool, is_legacy: bo
         "killtask",
     ];
 
-    let normalize = |s: &str| -> String {
-        s.chars()
-            .filter(|c| *c != '-' && *c != '_' && !c.is_ascii_whitespace())
-            .flat_map(|c| c.to_lowercase())
-            .collect()
-    };
-
-    let full_norm = normalize(reason);
-    if full_norm.is_empty() {
-        return is_legacy;
-    }
-    if full_norm.contains("removetask") {
-        return true;
-    }
-
-    let mut sub_tokens = reason
-        .split(':')
-        .map(normalize)
-        .filter(|t| !t.is_empty())
-        .peekable();
-
-    if let Some(first) = sub_tokens.peek() {
-        // If primary colon sub-token explicitly matches ACCEPT without REJECT (e.g. "swipe:finishActivity",
-        // "dismiss:pip"), accept it even if secondary metadata mentions an internal transition.
-        if ACCEPT.iter().any(|pat| first.contains(pat))
-            && !REJECT.iter().any(|pat| first.contains(pat))
-        {
-            return true;
-        }
-        if REJECT.iter().any(|pat| first.contains(pat)) {
-            return false;
-        }
-    }
-
-    let tokens: Vec<String> = sub_tokens.collect();
-    if tokens.iter().any(|t| REJECT.iter().any(|pat| t.contains(pat))) {
-        return false;
-    }
-    tokens.iter().any(|t| ACCEPT.iter().any(|pat| t.contains(pat)))
-}
-
-/// Parses `dumpsys activity recents` output into initial (taskId -> package) entries.
-pub fn parse_dumpsys_recents(output: &str) -> Vec<RecentTaskEntry> {
-    let mut results = Vec::new();
-    let mut cur_task_id: Option<i32> = None;
-    let mut cur_user_id: i32 = 0;
-    let mut cur_real_comp: Option<String> = None;
-    let mut cur_orig_comp: Option<String> = None;
-    let mut cur_cmp_comp: Option<String> = None;
-    let mut cur_affinity_pkg: Option<String> = None;
-
-    let flush = |results: &mut Vec<RecentTaskEntry>,
-                 task_id: &mut Option<i32>,
-                 user_id: &mut i32,
-                 real_c: &mut Option<String>,
-                 orig_c: &mut Option<String>,
-                 cmp_c: &mut Option<String>,
-                 aff_p: &mut Option<String>| {
-        if let Some(tid) = task_id.take() {
-            let comp_opt = real_c
-                .take()
-                .or_else(|| orig_c.take())
-                .or_else(|| cmp_c.take());
-            let pkg = comp_opt
-                .as_deref()
-                .and_then(extract_package_from_component)
-                .or_else(|| aff_p.take());
-            if let Some(package) = pkg {
-                results.push(RecentTaskEntry {
-                    task_id: tid,
-                    user_id: *user_id,
-                    component: comp_opt.unwrap_or_else(|| package.clone()),
-                    package,
-                });
-            }
-        }
-        *user_id = 0;
-        *real_c = None;
-        *orig_c = None;
-        *cmp_c = None;
-        *aff_p = None;
-    };
-
-    for raw_line in output.lines() {
-        let line = raw_line.trim();
-        if line.starts_with("* Recent #") || line.starts_with("Recent #") {
-            flush(
-                &mut results,
-                &mut cur_task_id,
-                &mut cur_user_id,
-                &mut cur_real_comp,
-                &mut cur_orig_comp,
-                &mut cur_cmp_comp,
-                &mut cur_affinity_pkg,
-            );
-            cur_task_id = extract_task_id_from_header(line);
-            if let Some(u) = extract_token_i32(line, "U=") {
-                cur_user_id = u;
-            }
-            if let Some(aff) = extract_token_str(line, "A=") {
-                cur_affinity_pkg = extract_package_from_affinity(aff);
-            }
+    // Only reason atoms can grant permission. Task/Activity metadata appended
+    // after the reason can contain application-selected names and is not intent.
+    let mut atoms = Vec::new();
+    for part in reason.split(':') {
+        let part = part.trim();
+        if part.is_empty() {
             continue;
         }
-
-        if cur_task_id.is_none() {
-            if let Some(id) = extract_token_i32(line, "id=") {
-                if line.contains("Task{") || line.contains("TaskRecord{") {
-                    cur_task_id = Some(id);
-                }
-            }
+        let atom_len = part.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_').count();
+        let atom: String = part[..atom_len].chars().filter(|c| *c != '-' && *c != '_').map(|c| c.to_ascii_lowercase()).collect();
+        if !atom.is_empty() {
+            atoms.push(atom);
         }
-
-        if cur_task_id.is_some() {
-            if let Some(u) = extract_token_i32(line, "userId=") {
-                cur_user_id = u;
-            }
-            if cur_real_comp.is_none() {
-                if let Some(val) = extract_token_str(line, "realActivity=") {
-                    if extract_package_from_component(val).is_some() {
-                        cur_real_comp = Some(val.to_string());
-                    }
-                }
-            }
-            if cur_orig_comp.is_none() {
-                if let Some(val) = extract_token_str(line, "origActivity=") {
-                    if extract_package_from_component(val).is_some() {
-                        cur_orig_comp = Some(val.to_string());
-                    }
-                }
-            }
-            if cur_cmp_comp.is_none() {
-                if let Some(val) = extract_token_str(line, "cmp=") {
-                    let clean = val.trim_end_matches('}');
-                    if extract_package_from_component(clean).is_some() {
-                        cur_cmp_comp = Some(clean.to_string());
-                    }
-                }
-            }
-            if cur_affinity_pkg.is_none() {
-                if let Some(val) = extract_token_str(line, "affinity=") {
-                    cur_affinity_pkg = extract_package_from_affinity(val);
-                }
-            }
+        if atom_len != part.len() {
+            break;
         }
     }
+    if atoms.iter().any(|atom| atom == "removetask") {
+        return true;
+    }
+    let accepted = |atom: &str| ACCEPT.contains(&atom) || matches!(atom, "cleanrecenttask" | "removerecenttask" | "recenttasks");
+    if atoms.first().map(|atom| accepted(atom)).unwrap_or(false) {
+        return true;
+    }
+    if atoms.iter().any(|atom| REJECT.contains(&atom.as_str())) {
+        return false;
+    }
+    atoms.iter().any(|atom| accepted(atom))
+}
 
-    flush(
-        &mut results,
-        &mut cur_task_id,
-        &mut cur_user_id,
-        &mut cur_real_comp,
-        &mut cur_orig_comp,
-        &mut cur_cmp_comp,
-        &mut cur_affinity_pkg,
-    );
-
+/// Parses only top-level Task.dump identity fields. Intent and description
+/// strings are not task identity, even when they contain field-looking words.
+pub fn parse_dumpsys_recents(output: &str) -> Vec<RecentTaskEntry> {
+    struct Draft {
+        task_id: i32,
+        indent: usize,
+        user_id: i32,
+        saw_user: bool,
+        real: Option<String>,
+        orig: Option<String>,
+        closed: bool,
+        ambiguous: bool,
+    }
+    impl Draft {
+        fn finish(self) -> Option<RecentTaskEntry> {
+            if self.ambiguous { return None; }
+            let component = self.real.or(self.orig)?;
+            let package = extract_package_from_component(&component)?;
+            Some(RecentTaskEntry {
+                task_id: self.task_id, user_id: self.user_id, package, component,
+            })
+        }
+    }
+    let mut results = Vec::new();
+    let mut current: Option<Draft> = None;
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        let indent = raw_line.len() - raw_line.trim_start().len();
+        if line.starts_with("* Recent #") || line.starts_with("Recent #") {
+            if let Some(entry) = current.take().and_then(Draft::finish) { results.push(entry); }
+            current = extract_task_id_from_header(line).map(|task_id| Draft {
+                task_id, indent: indent + 2, user_id: -1, saw_user: false,
+                real: None, orig: None, closed: false, ambiguous: false,
+            });
+            continue;
+        }
+        let Some(task) = current.as_mut() else { continue; };
+        if line.is_empty() { continue; }
+        if indent != task.indent {
+            // Nested Activity dumps do not describe the task owner.
+            if indent < task.indent && !task.closed { task.ambiguous = true; }
+            continue;
+        }
+        if raw_line.chars().any(|c| c.is_control()) {
+            task.ambiguous = true;
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("userId=") {
+            if task.closed || task.saw_user { task.ambiguous = true; }
+            task.saw_user = true;
+            match value.split_whitespace().next().and_then(|v| v.parse::<i32>().ok()) {
+                Some(user) if user >= 0 => task.user_id = user,
+                _ => task.ambiguous = true,
+            }
+        } else if let Some(value) = line.strip_prefix("realActivity=")
+            .or_else(|| line.strip_prefix("mActivityComponent="))
+        {
+            if task.closed || task.real.is_some() { task.ambiguous = true; }
+            task.real = parse_dump_component(value);
+            if task.real.is_none() { task.ambiguous = true; }
+        } else if let Some(value) = line.strip_prefix("origActivity=") {
+            if task.closed || task.orig.is_some() { task.ambiguous = true; }
+            task.orig = parse_dump_component(value);
+            if task.orig.is_none() { task.ambiguous = true; }
+        } else if line.starts_with("Activities=") || line.starts_with("lastDescription=") {
+            task.closed = true;
+        } else if (line.starts_with("intent={") || line.starts_with("affinityIntent={"))
+            && !line.ends_with('}')
+        {
+            // Do not interpret continuations of an incomplete free-form intent.
+            task.ambiguous = true;
+        }
+    }
+    if let Some(entry) = current.and_then(Draft::finish) { results.push(entry); }
     results
 }
 
+fn parse_dump_component(value: &str) -> Option<String> {
+    let (package, class) = value.split_once('/')?;
+    if !is_valid_package_name(package) || class.is_empty()
+        || !class.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '$'))
+    { return None; }
+    Some(value.to_owned())
+}
+
 fn extract_task_id_from_header(line: &str) -> Option<i32> {
-    let after_brace = line.split('{').nth(1).unwrap_or(line);
-    for token in after_brace.split_whitespace() {
-        if let Some(num) = token.strip_prefix('#') {
-            if let Ok(id) = num.trim_end_matches('}').parse::<i32>() {
-                return Some(id);
-            }
-        }
-        if let Some(num) = token.strip_prefix("id=") {
-            if let Ok(id) = num.trim_end_matches('}').parse::<i32>() {
-                return Some(id);
-            }
-        }
-    }
-    None
-}
-
-fn extract_token_str<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
-    let mut start = 0usize;
-    while let Some(rel) = line[start..].find(prefix) {
-        let pos = start + rel;
-        let boundary_ok = pos == 0 || {
-            let prev = line.as_bytes()[pos - 1];
-            !(prev.is_ascii_alphanumeric() || prev == b'_')
-        };
-        if boundary_ok {
-            let rest = &line[pos + prefix.len()..];
-            return rest.split_whitespace().next();
-        }
-        start = pos + 1;
-    }
-    None
-}
-
-fn extract_token_i32(line: &str, prefix: &str) -> Option<i32> {
-    let val = extract_token_str(line, prefix)?;
-    val.trim_end_matches('}').parse::<i32>().ok()
+    let recent = line.strip_prefix("* Recent #").or_else(|| line.strip_prefix("Recent #"))?;
+    let (index, task) = recent.split_once(": ")?;
+    index.parse::<u32>().ok()?;
+    let fields = task.strip_prefix("Task{").or_else(|| task.strip_prefix("TaskRecord{"))?
+        .strip_suffix('}')?;
+    let mut fields = fields.split_whitespace();
+    let identity = fields.next()?;
+    if identity.is_empty() || !identity.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    let id = fields.next()?.strip_prefix('#')?.parse::<i32>().ok()?;
+    (id >= 0).then_some(id)
 }
 
 /// Parses `dumpsys activity activities` into `(Option<user_id>, package)` foreground targets.
@@ -655,11 +558,11 @@ pub fn parse_foreground_targets(dumpsys_output: &str) -> HashSet<(Option<i32>, S
     let mut targets = HashSet::new();
     for raw_line in dumpsys_output.lines() {
         let line = raw_line.trim();
-        let is_fg_line = line.contains("topResumedActivity=")
-            || line.contains("mResumedActivity:")
-            || line.contains("ResumedActivity:")
-            || line.contains("mFocusedApp=")
-            || line.contains("mCurrentFocus=");
+        let is_fg_line = line.starts_with("topResumedActivity=")
+            || line.starts_with("mResumedActivity:")
+            || line.starts_with("ResumedActivity:")
+            || line.starts_with("mFocusedApp=")
+            || line.starts_with("mCurrentFocus=");
         if !is_fg_line {
             continue;
         }
@@ -691,63 +594,71 @@ pub fn parse_foreground_packages(dumpsys_output: &str) -> HashSet<String> {
         .collect()
 }
 
-fn contains_exact_pkg_token(line: &str, pkg: &str) -> bool {
-    if pkg.is_empty() {
-        return false;
-    }
-    let mut start = 0;
-    while let Some(pos) = line[start..].find(pkg) {
-        let abs = start + pos;
-        let before_ok = abs == 0
-            || !matches!(
-                line.as_bytes()[abs - 1],
-                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'.'
-            );
-        let after_idx = abs + pkg.len();
-        let after_ok = after_idx >= line.len()
-            || !matches!(
-                line.as_bytes()[after_idx],
-                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'.'
-            );
-        if before_ok && after_ok {
-            return true;
+// AudioAttributes may contain app-supplied tags. Call this only on the
+// structural prefix before `attr:`; require whole field names and values.
+fn audio_field<'a>(line: &'a str, names: &[&str]) -> Option<&'a str> {
+    let mut tokens = line.split_whitespace();
+    while let Some(token) = tokens.next() {
+        for name in names {
+            if let Some(value) = token.strip_prefix(name) {
+                return if value.is_empty() { tokens.next() } else { Some(value) };
+            }
         }
-        start = abs + pkg.len();
     }
-    false
+    None
 }
 
 fn extract_uid_pid_from_audio_line(line: &str) -> Option<(u32, u32)> {
-    let tok = extract_token_str(line, "u/pid:")?;
+    let tok = audio_field(line, &["u/pid:"])?;
     let (u_str, p_str) = tok.split_once('/')?;
-    let uid = u_str.parse::<u32>().ok()?;
-    let pid_digits: String = p_str
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    let pid = pid_digits.parse::<u32>().ok()?;
-    Some((uid, pid))
+    Some((u_str.parse::<u32>().ok()?, p_str.parse::<u32>().ok()?))
 }
 
 fn contains_playing_state(line: &str) -> bool {
-    if line.contains("state=PLAYING") || line.contains("PLAYING(3)") {
-        return true;
+    let Some(mut value) = line.trim().strip_prefix("state=") else {
+        return false;
+    };
+    value = value.trim_start();
+    if let Some(state) = value.strip_prefix("PlaybackState") {
+        let state = state.trim_start();
+        let Some(fields) = state.strip_prefix('{').or_else(|| state.strip_prefix('(')) else {
+            return false;
+        };
+        let Some(state) = fields.trim_start().strip_prefix("state=") else {
+            return false;
+        };
+        value = state.trim_start();
     }
-    let mut start = 0;
-    while let Some(pos) = line[start..].find("state=3") {
-        let after = start + pos + "state=3".len();
-        if after >= line.len() || !line.as_bytes()[after].is_ascii_digit() {
-            return true;
-        }
-        start = after;
-    }
-    false
+
+    // Only the initial state value is structural. Error messages and custom
+    // actions later in PlaybackState.toString() are supplied by the app.
+    ["3", "PLAYING", "PLAYING(3)"].iter().any(|playing| {
+        value.strip_prefix(playing).is_some_and(|rest| {
+            let rest = rest.trim_start();
+            rest.is_empty() || rest.starts_with([',', '}', ')'])
+        })
+    })
 }
 
-/// Checks `dumpsys audio` and `dumpsys media_session` for active audio playback by `pkg`.
-#[cfg(test)]
-pub fn is_package_playing_audio(pkg: &str, dumpsys_audio: &str, dumpsys_media: &str) -> bool {
-    is_package_playing_audio_for_user(pkg, -1, dumpsys_audio, dumpsys_media, &|_, _| None)
+fn media_owner_user(line: &str) -> Option<i32> {
+    let mut fields = line.split(", ");
+    fields.next()?.strip_prefix("ownerPid=")?.parse::<u32>().ok()?;
+    fields.next()?.strip_prefix("ownerUid=")?.parse::<u32>().ok()?;
+    let user = fields.next()?.strip_prefix("userId=")?.parse::<i32>().ok()?;
+    if fields.next().is_some() || user < 0 { return None; }
+    Some(user)
+}
+
+fn media_session_header_user(line: &str) -> Option<i32> {
+    let (identity, user) = line.strip_suffix(')')?.rsplit_once(" (userId=")?;
+    // A field line is never a boundary because a title mentions userId.
+    if ["state=", "metadata:", "queueTitle=", "audioAttrs="].iter().any(|field| identity.starts_with(field))
+        || !identity.split_whitespace().any(|token| {
+            is_valid_package_name(token.split('/').next().unwrap_or(""))
+        })
+    { return None; }
+    let user = user.parse::<i32>().ok()?;
+    (user >= 0).then_some(user)
 }
 
 pub fn is_package_playing_audio_for_user(
@@ -757,96 +668,97 @@ pub fn is_package_playing_audio_for_user(
     dumpsys_media: &str,
     uid_pid_resolver: &dyn Fn(u32, u32) -> Option<String>,
 ) -> bool {
-    // 1. `dumpsys audio`: started AudioPlaybackConfiguration lines (with `pkg:` on Android 13+ or `u/pid:` on Android 10-12)
+    // 1. AudioPlaybackConfiguration's UID/PID and state precede `attr:`.
+    // Package names or state-like text in AudioAttributes are not identities.
+    // All supported AOSP formats include u/pid; bind it to PackageManager data.
     for line in dumpsys_audio.lines() {
-        let lower = line.to_ascii_lowercase();
-        if !(lower.contains("state:started") || lower.contains("state=started")) {
+        let structural = line.split("attr:").next().unwrap_or("");
+        let structural = structural.split("attr=").next().unwrap_or("");
+        if !audio_field(structural, &["state:", "state="])
+            .is_some_and(|state| state.eq_ignore_ascii_case("started"))
+        {
             continue;
         }
-        let upid = extract_uid_pid_from_audio_line(line);
-        let user_ok = match (user_id, upid) {
-            (u, Some((uid, _))) if u >= 0 => (uid / 100_000) as i32 == u,
-            _ => true,
+        let Some((uid, pid)) = extract_uid_pid_from_audio_line(structural) else {
+            continue;
         };
-        if !user_ok {
+        if user_id >= 0 && (uid / 100_000) as i32 != user_id {
             continue;
         }
-        if contains_exact_pkg_token(line, pkg) {
+        if uid_pid_resolver(uid, pid).as_deref() == Some(pkg) {
             return true;
         }
-        if let Some((uid, pid)) = upid {
-            if uid_pid_resolver(uid, pid).as_deref() == Some(pkg) {
-                return true;
-            }
-        }
     }
 
-    // 2. `dumpsys media_session`: per-session block matching `package=`, optional `userId=`, `active=true` (when present), and playing state.
-    let mut in_pkg_session = false;
-    let mut block_user_ok = true;
-    let mut saw_active = false;
-    let mut is_active = false;
-    let mut is_playing = false;
-
-    let session_matches = |in_pkg: bool, user_ok: bool, saw_act: bool, act: bool, playing: bool| {
-        in_pkg && user_ok && playing && (!saw_act || act)
-    };
-
+    // 2. MediaSessionRecord.dump emits a complete owner tuple immediately
+    // followed by package. Never infer user or boundaries from arbitrary text.
+    let mut record_user: Option<i32> = None;
+    let mut record_indent = 0;
+    let mut stage = 0u8;
+    let mut matching = false;
+    let mut active = false;
+    let mut may_start_owner = true;
+    let mut header_user: Option<i32> = None;
     for raw_line in dumpsys_media.lines() {
         let line = raw_line.trim();
-        let is_boundary = line.starts_with("Sessions Stack")
-            || line.starts_with("User Records")
-            || line.starts_with("Media button session")
-            || line.starts_with("Volume key")
-            || line.starts_with("AudioPlaybackMonitor")
-            || line.contains("SessionImpl")
-            || line.contains("(userId=");
-        if is_boundary {
-            if session_matches(in_pkg_session, block_user_ok, saw_active, is_active, is_playing) {
-                return true;
-            }
-            in_pkg_session = false;
-            block_user_ok = true;
-            saw_active = false;
-            is_active = false;
-            is_playing = false;
-        }
-
-        if user_id >= 0 {
-            if let Some(u) = extract_token_i32(line, "userId=").or_else(|| {
-                line.find("userId=")
-                    .and_then(|p| line[p + 7..].split(')').next())
-                    .and_then(|s| s.trim().parse::<i32>().ok())
-            }) {
-                block_user_ok = u == user_id;
+        let indent = raw_line.len() - raw_line.trim_start().len();
+        if let Some(user) = media_session_header_user(line) {
+            if record_user.is_none() || indent < record_indent {
+                record_user = None;
+                header_user = Some(user);
+                stage = 0;
+                may_start_owner = true;
+                continue;
             }
         }
-
-        if line.contains("package=") {
-            if session_matches(in_pkg_session, block_user_ok, saw_active, is_active, is_playing) {
-                return true;
+        if may_start_owner {
+            if let Some(user) = media_owner_user(line) {
+                record_user = Some(user);
+                record_indent = indent;
+                stage = if header_user.is_some_and(|expected| expected != user) { 9 } else { 1 };
+                matching = false;
+                active = false;
+                may_start_owner = false;
             }
-            in_pkg_session = contains_exact_pkg_token(line, pkg);
-            saw_active = false;
-            is_active = false;
-            is_playing = false;
+            continue;
         }
-
-        if in_pkg_session {
-            if line.contains("active=true") {
-                saw_active = true;
-                is_active = true;
-            } else if line.contains("active=false") {
-                saw_active = true;
-                is_active = false;
+        if stage == 9 || record_user.is_none() {
+            continue; // Following app-controlled text cannot change this record.
+        }
+        if indent != record_indent || line.is_empty() {
+            stage = 9;
+            continue;
+        }
+        if stage == 1 {
+            matching = line.strip_prefix("package=") == Some(pkg)
+                && (user_id < 0 || record_user == Some(user_id));
+            if !line.strip_prefix("package=").is_some_and(is_valid_package_name) {
+                stage = 9;
+            } else {
+                stage = 2;
             }
-            if contains_playing_state(line) {
-                is_playing = true;
-            }
+            continue;
+        }
+        let rank = if line.starts_with("launchIntent=") { 3 }
+            else if line.starts_with("mediaButtonReceiver=") { 4 }
+            else if line == "active=true" || line == "active=false" { 5 }
+            else if line.strip_prefix("flags=").is_some_and(|v| v.parse::<u64>().is_ok()) { 6 }
+            else if line.strip_prefix("rating type=").is_some_and(|v| v.parse::<u32>().is_ok()) { 7 }
+            else if line.strip_prefix("controllers:").is_some_and(|v| v.trim().parse::<u32>().is_ok()) { 8 }
+            else if line.starts_with("state=") { 9 }
+            else { 0 };
+        if rank == 0 || rank <= stage {
+            stage = 9; // Unknown continuations, duplicates, or reordered fields are ambiguous.
+            continue;
+        }
+        stage = rank;
+        if rank == 5 {
+            active = line == "active=true";
+        } else if rank == 9 && matching && active && contains_playing_state(line) {
+            return true;
         }
     }
-
-    session_matches(in_pkg_session, block_user_ok, saw_active, is_active, is_playing)
+    false
 }
 
 #[cfg(test)]
@@ -860,7 +772,7 @@ mod tests {
             parse_event_line(a14),
             Some(AndroidEvent::TaskRemoved {
                 task_id: 142,
-                user_id: Some(0),
+                user_id: None,
                 reason: "removeTask".into(),
                 has_reason: true,
                 is_legacy: false,
@@ -879,13 +791,13 @@ mod tests {
             })
         );
 
-        // Comma inside reason and 3-arg rootTaskId must not misparse user_id or drop prefix.
+        // Neither displayId nor rootTaskId identifies a user; preserve the reason.
         let comma = "12-02 18:30:01.123  1000  1234  5678 I wm_task_removed: [142,98765432,10,removeTask,caller=ui]";
         assert_eq!(
             parse_trusted_event_line(comma).map(|(e, _)| e),
             Some(AndroidEvent::TaskRemoved {
                 task_id: 142,
-                user_id: Some(10),
+                user_id: None,
                 reason: "removeTask,caller=ui".into(),
                 has_reason: true,
                 is_legacy: false,
@@ -990,6 +902,10 @@ mod tests {
         assert!(!is_user_task_removal_reason("pip-dismiss-internal", true, false));
         assert!(!is_user_task_removal_reason("pip:dismiss", true, false));
         assert!(!is_user_task_removal_reason("", false, false));
+        assert!(!is_user_task_removal_reason("removeChild:finishActivity last r=ActivityRecord{123 u0 com.example.removetask/.Main}", true, false));
+        assert!(!is_user_task_removal_reason("removeChild:finishActivity last r=ActivityRecord{123 u0 com.example/.removeTask}", true, false));
+        assert!(!is_user_task_removal_reason("removeChild:reason com.example:removeTask", true, false));
+        assert!(is_user_task_removal_reason("removeChild:remove-task last r=ActivityRecord{123 u0 com.example/.Main}", true, false));
     }
 
     #[test]
@@ -1000,9 +916,10 @@ ACTIVITY MANAGER RECENT TASKS (dumpsys activity recents)
     userId=0 effectiveUid=u0a234
     realActivity=com.tencent.mm/.ui.LauncherUI
     intent={act=android.intent.action.MAIN cmp=com.tencent.mm/.ui.LauncherUI}
-  * Recent #1: Task{d4e5f6 other_id=999 id=143 type=standard A=10300:com.example.app:remote}
+  * Recent #1: Task{d4e5f6 #143 type=standard A=10300:com.example.app:remote}
     userId=10
     affinity=10300:com.example.app:remote
+    realActivity=com.example.app/.Main
 "#;
         let parsed = parse_dumpsys_recents(recents);
         assert_eq!(parsed.len(), 2);
@@ -1022,11 +939,14 @@ ACTIVITY MANAGER RECENT TASKS (dumpsys activity recents)
         let fg_targets = parse_foreground_targets(activities);
         assert!(fg_targets.contains(&(Some(10), "com.example.fg".into())));
 
-        let audio = "  AudioPlaybackConfiguration piid:12 type:AAudio u/pid:10200/555 state:started attr:USAGE_MEDIA pkg:com.netease.cloudmusic\n";
-        assert!(is_package_playing_audio("com.netease.cloudmusic", audio, ""));
-        assert!(!is_package_playing_audio("com.netease.cloud", audio, ""));
+        let audio = "  AudioPlaybackConfiguration piid:12 type:AAudio u/pid:10200/555 state:started attr:USAGE_MEDIA\n";
+        let resolve = |uid, pid| if uid == 10200 && pid == 555 {
+            Some("com.netease.cloudmusic".into())
+        } else { None };
+        assert!(is_package_playing_audio_for_user("com.netease.cloudmusic", 0, audio, "", &resolve));
+        assert!(!is_package_playing_audio_for_user("com.netease.cloud", 0, audio, "", &resolve));
 
-        // Android 10-12 dumpsys audio without pkg: falls back to u/pid resolution.
+        // Audio identity comes from the UID/PID, also on older Android releases.
         let audio_a11 = "  AudioPlaybackConfiguration piid:14 type:AudioTrack u/pid:1010200/777 state:started attr:USAGE_GAME\n";
         assert!(is_package_playing_audio_for_user(
             "com.game.audio",
@@ -1043,11 +963,180 @@ ACTIVITY MANAGER RECENT TASKS (dumpsys activity recents)
             &|_, _| Some("com.game.audio".into())
         ));
 
-        let media = "  com.spotify.music (userId=0)\n    package=com.spotify.music\n    active=false\n    state=PlaybackState {state=3, position=1200}\n  User Records:\n    state=30\n";
+        let media = "  com.spotify.music (userId=0)\n    ownerPid=12, ownerUid=10200, userId=0\n    package=com.spotify.music\n    active=false\n    state=PlaybackState {state=3, position=1200}\n  User Records:\n    state=30\n";
         assert!(!is_package_playing_audio_for_user("com.spotify.music", 0, "", media, &|_, _| None));
 
-        let media_active = "  com.spotify.music (userId=0)\n    package=com.spotify.music\n    active=true\n    state=PlaybackState {state=3, position=1200}\n";
+        let media_active = "  com.spotify.music (userId=0)\n    ownerPid=12, ownerUid=10200, userId=0\n    package=com.spotify.music\n    active=true\n    state=PlaybackState {state=3, position=1200}\n";
         assert!(is_package_playing_audio_for_user("com.spotify.music", 0, "", media_active, &|_, _| None));
         assert!(!is_package_playing_audio_for_user("com.spotify.music", 10, "", media_active, &|_, _| None));
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn removal_display_is_never_an_android_user() {
+        for display_id in [0, 2, 10] {
+            let line = format!("12-02 21:01:00.000 1000 100 101 I wm_task_removed: [142,142,{display_id},removeTask]");
+            assert!(matches!(parse_trusted_event_line(&line), Some((AndroidEvent::TaskRemoved { user_id: None, .. }, _))));
+        }
+    }
+
+    #[test]
+    fn recents_needs_component_identity_and_preserves_unknown_user() {
+        let affinity_only = "* Recent #0: Task{a123 #142 type=standard A=10200:com.other.package U=0}\n  userId=0\n  affinity=10200:com.other.package\n";
+        assert!(parse_dumpsys_recents(affinity_only).is_empty());
+        let missing_user = "* Recent #0: Task{a123 #142 type=standard}\n  realActivity=com.example.app/.Main\n";
+        assert_eq!(parse_dumpsys_recents(missing_user)[0].user_id, -1);
+    }
+
+    #[test]
+    fn media_metadata_cannot_supply_playback_state() {
+        let media = "com.example.music (userId=0)\n  ownerPid=10, ownerUid=10200, userId=0\n  package=com.example.music\n  active=true\n  state=PlaybackState {state=2, position=1200}\n  metadata: episode state=3\n  queueTitle=active=true state=PLAYING\n";
+        assert!(!is_package_playing_audio_for_user("com.example.music", 0, "", media, &|_, _| None));
+        let playing = media.replace("{state=2,", "{state=3,");
+        assert!(is_package_playing_audio_for_user("com.example.music", 0, "", &playing, &|_, _| None));
+    }
+
+    #[test]
+    fn media_state_reads_only_the_initial_structural_value() {
+        for state in [
+            "PlaybackState {state=2, position=0, error=diagnostic state=3}",
+            "PlaybackState {state=PAUSED(2), custom actions=[name=PLAYING(3)]}",
+            "PlaybackState(state=2, error=state=PLAYING)",
+            "PlaybackState{state=30, error=state=3}",
+            "PlaybackState{state=3extra, error=state=3}",
+            "PlaybackState{state=PLAYING(30), error=state=3}",
+            "PlaybackState{error=state=3}",
+        ] {
+            let media = format!("ownerPid=12, ownerUid=10200, userId=0\npackage=com.example.player\nactive=true\nstate={state}\n");
+            assert!(!is_package_playing_audio_for_user(
+                "com.example.player", 0, "", &media, &|_, _| None
+            ), "accepted non-playing state: {state}");
+        }
+        for state in [
+            "PlaybackState {state=3, position=0, error=state=2}",
+            "PlaybackState {state=PLAYING(3), position=0, custom actions=[]}",
+            "PlaybackState(state=3, position=0)",
+            "PlaybackState{state=PLAYING, position=0}",
+            "3",
+        ] {
+            let media = format!("ownerPid=12, ownerUid=10200, userId=0\npackage=com.example.player\nactive=true\nstate={state}\n");
+            assert!(is_package_playing_audio_for_user(
+                "com.example.player", 0, "", &media, &|_, _| None
+            ), "missed playing state: {state}");
+        }
+    }
+
+    #[test]
+    fn audio_attributes_cannot_supply_state_or_identity() {
+        let resolve_player = |_, _| Some("com.example.player".into());
+        for audio in [
+            "AudioPlaybackConfiguration piid:1 u/pid:10200/123 state:paused attr:AudioAttributes tags=state:started",
+            "AudioPlaybackConfiguration piid:1 u/pid:10200/123 state:started-extra attr:AudioAttributes",
+            "AudioPlaybackConfiguration piid:1 state:started attr:AudioAttributes tags=u/pid:10200/123 pkg:com.example.player",
+            "AudioPlaybackConfiguration piid:1 u/pid:10200/123extra state:started attr:AudioAttributes",
+            "AudioPlaybackConfiguration piid:1 u/pid:10200/123 state:paused state:started attr:AudioAttributes",
+        ] {
+            assert!(!is_package_playing_audio_for_user(
+                "com.example.player", 0, audio, "", &resolve_player
+            ), "accepted untrusted audio fields: {audio}");
+        }
+        let audio = "AudioPlaybackConfiguration piid:1 u/pid:10201/123 state:started attr:AudioAttributes tags=pkg:com.example.player u/pid:10200/123";
+        assert!(!is_package_playing_audio_for_user(
+            "com.example.player", 0, audio, "", &|_, _| Some("com.example.other".into())
+        ));
+        // Even a package-looking token outside attributes cannot override UID ownership.
+        let audio = "AudioPlaybackConfiguration piid:1 u/pid:10201/123 pkg:com.example.player state:started attr:AudioAttributes";
+        assert!(!is_package_playing_audio_for_user(
+            "com.example.player", 0, audio, "", &|_, _| Some("com.example.other".into())
+        ));
+    }
+
+    #[test]
+    fn audio_structural_formats_preserve_uid_and_user_identity() {
+        for audio in [
+            "AudioPlaybackConfiguration piid:1 type:android.media.AudioTrack u/pid:1010200/123 state:started attr:AudioAttributes tags=state:paused pkg:com.example.other",
+            "ID:1 -- type:android.media.AudioTrack -- u/pid:1010200/123 -- state:started -- attr:AudioAttributes tags=state:paused",
+            "AudioPlaybackConfiguration piid:1 u/pid:1010200/123 state=started attr:AudioAttributes",
+        ] {
+            let resolve = |uid, pid| if uid == 1010200 && pid == 123 {
+                Some("com.example.player".into())
+            } else { None };
+            assert!(is_package_playing_audio_for_user("com.example.player", 10, audio, "", &resolve));
+            assert!(!is_package_playing_audio_for_user("com.example.player", 0, audio, "", &resolve));
+        }
+    }
+
+    #[test]
+    fn recents_uses_formal_identity_and_supports_latest_task_fields() {
+        let recents = "  * Recent #0: Task{a123 #142 type=standard A=10200:com.example.app U=0}\n    userId=10 effectiveUid=u10a200\n    intent={act=android.intent.action.VIEW cmp=com.example.viewer/.Main}\n    origActivity=com.example.alias/.Entry\n    mActivityComponent=com.example.app/.Main\n    Activities=[ActivityRecord{ab u10 com.example.viewer/.Main}]\n      realActivity=com.example.viewer/.Main\n    lastDescription=activity details\n";
+        let entries = parse_dumpsys_recents(recents);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].user_id, 10);
+        assert_eq!(entries[0].package, "com.example.app");
+        let intent_only = "* Recent #0: TaskRecord{a123 #142 A=com.example.viewer U=0}\n  userId=0\n  intent={cmp=com.example.viewer/.Main}\n";
+        assert!(parse_dumpsys_recents(intent_only).is_empty());
+        let original = "* Recent #0: TaskRecord{a123 #142 A=com.example.app U=0}\n  userId=0\n  origActivity=com.example.app/.Entry\n";
+        assert_eq!(parse_dumpsys_recents(original)[0].package, "com.example.app");
+    }
+
+    #[test]
+    fn recents_rejects_ambiguous_or_duplicate_identity_records() {
+        for body in [
+            "  userId=0\n  userId=10\n  realActivity=com.example.app/.Main\n",
+            "  userId=0\n  realActivity=com.example.app/.Main\n  mActivityComponent=com.example.app/.Other\n",
+            "  userId=0\n  intent={act=android.intent.action.VIEW\n    continued details}\n  realActivity=com.example.app/.Main\n",
+            "  userId=0\n  realActivity=com.example.app/.Main\ncontinued details\n",
+            "  userId=0\n  realActivity=com.example.app/.Main additional text\n",
+        ] {
+            let recents = format!("* Recent #0: Task{{a123 #142 type=standard}}\n{body}");
+            assert!(parse_dumpsys_recents(&recents).is_empty());
+        }
+        let misplaced = "* Recent #0: Task{a123 #142 type=standard}\n  userId=0\n  intent={cmp=com.example.app/.Main realActivity=com.example.app/.Main userId=10}\n";
+        assert!(parse_dumpsys_recents(misplaced).is_empty());
+    }
+
+    #[test]
+    fn media_owner_fields_keep_session_user_stable() {
+        let media = "Music com.example.player/Music (userId=10)\n  ownerPid=12, ownerUid=1010200, userId=10\n  package=com.example.player\n  launchIntent=null\n  mediaButtonReceiver=null\n  active=true\n  flags=3\n  rating type=0\n  controllers: 1\n  state=PlaybackState {state=PLAYING(3), position=0, error=userId=0}\n  metadata: SessionImpl userId=0\n  queueTitle=track, size=1\n";
+        assert!(is_package_playing_audio_for_user("com.example.player", 10, "", media, &|_, _| None));
+        assert!(!is_package_playing_audio_for_user("com.example.player", 0, "", media, &|_, _| None));
+        let conflicting_header = media.replacen("(userId=10)", "(userId=0)", 1);
+        assert!(!is_package_playing_audio_for_user("com.example.player", 10, "", &conflicting_header, &|_, _| None));
+    }
+
+    #[test]
+    fn media_requires_complete_owner_and_one_ordered_state_record() {
+        for media in [
+            "package=com.example.player\nactive=true\nstate=PlaybackState {state=3}\n",
+            "ownerPid=12, userId=0\npackage=com.example.player\nactive=true\nstate=PlaybackState {state=3}\n",
+            "ownerPid=12, ownerUid=10200, userId=0\npackage=com.example.player\nactive=false\nactive=true\nstate=PlaybackState {state=3}\n",
+            "ownerPid=12, ownerUid=10200, userId=0\npackage=com.example.player\nactive=true\nstate=PlaybackState {state=2}\nstate=PlaybackState {state=3}\n",
+            "ownerPid=12, ownerUid=10200, userId=0\npackage=com.example.player\nlaunchIntent=null\ncontinued details\nactive=true\nstate=PlaybackState {state=3}\n",
+        ] {
+            assert!(!is_package_playing_audio_for_user("com.example.player", 0, "", media, &|_, _| None));
+        }
+        let sessions = "Music com.example.player/Music (userId=10)\n  ownerPid=12, ownerUid=1010200, userId=10\n  package=com.example.player\n  active=true\n  state=PlaybackState {state=3}\nMusic com.example.player/Music/2 (userId=0)\n  ownerPid=13, ownerUid=10200, userId=0\n  package=com.example.player\n  active=true\n  state=PlaybackState {state=3}\n";
+        assert!(is_package_playing_audio_for_user("com.example.player", 0, "", sessions, &|_, _| None));
+    }
+
+    #[test]
+    fn strict_system_header_requires_timestamp_and_exact_fields() {
+        for line in [
+            "bad-date bad-time 1000 100 101 I wm_task_removed: [142,142,0,removeTask]",
+            "12-02 21:01:00.000 1000 100 101 I ignored wm_task_removed: [142,142,0,removeTask]",
+        ] {
+            assert!(parse_trusted_event_line(line).is_none());
+        }
+    }
+    #[test]
+    fn foreground_uses_only_formal_field_lines() {
+        let descriptions = "intent={act=example mResumedActivity: com.example.notes/.Main}\nlastDescription=mFocusedApp=com.example.notes/.Main\n";
+        assert!(parse_foreground_targets(descriptions).is_empty());
+        let formal = "  topResumedActivity=ActivityRecord{ab u10 com.example.notes/.Main t12}\n";
+        assert!(parse_foreground_targets(formal).contains(&(Some(10), "com.example.notes".into())));
     }
 }

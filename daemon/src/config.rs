@@ -199,19 +199,16 @@ impl ConfigStore {
                 // Keep prior config across transient 0-byte truncation (e.g. non-atomic editor).
                 (prev.config.clone(), prev.conf_stamp.clone())
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (Config::default(), conf_stamp),
             Err(_) => (prev.config.clone(), prev.conf_stamp.clone()),
         };
 
         let (new_whitelist, next_white_stamp) = match fs::read_to_string(&white_path) {
             Ok(s) => (parse_package_list_str(&s), white_stamp),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (HashSet::new(), white_stamp),
             Err(_) => (prev.whitelist.clone(), prev.white_stamp.clone()),
         };
 
         let (new_blacklist, next_black_stamp) = match fs::read_to_string(&black_path) {
             Ok(s) => (parse_package_list_str(&s), black_stamp),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (HashSet::new(), black_stamp),
             Err(_) => (prev.blacklist.clone(), prev.black_stamp.clone()),
         };
 
@@ -416,6 +413,27 @@ com.eg.valid_pkg2
         assert_eq!(snap.config.delay_ms, 1200);
         assert!(snap.paused);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temporarily_missing_policy_files_preserve_last_successful_state() {
+        let dir = std::env::temp_dir().join(format!("sr_cfg_missing_{}", crate::sys::current_pid()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.conf"), "MODE=blacklist\n").unwrap();
+        fs::write(dir.join("whitelist.txt"), "com.example.keep\n").unwrap();
+        fs::write(dir.join("blacklist.txt"), "com.example.target\n").unwrap();
+        let store = ConfigStore::load_from_dir(&dir);
+        for name in ["config.conf", "whitelist.txt", "blacklist.txt"] { fs::remove_file(dir.join(name)).unwrap(); }
+        store.reload_if_changed(&dir, true);
+        let snap = store.snapshot();
+        assert_eq!(snap.config.mode, WorkMode::Blacklist);
+        assert!(snap.whitelist.contains("com.example.keep"));
+        assert!(snap.blacklist.contains("com.example.target"));
+        fs::write(dir.join("whitelist.txt"), "").unwrap();
+        store.reload_if_changed(&dir, true);
+        assert!(store.snapshot().whitelist.is_empty(), "an explicit empty list still clears the policy");
         let _ = fs::remove_dir_all(&dir);
     }
 

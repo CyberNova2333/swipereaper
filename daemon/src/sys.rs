@@ -11,6 +11,7 @@ use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -706,6 +707,7 @@ pub struct CmdOutput {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+    pub stdout_truncated: bool,
 }
 
 fn read_nonblocking_append(
@@ -713,6 +715,7 @@ fn read_nonblocking_append(
     buf: &mut Vec<u8>,
     max_bytes: usize,
     deadline: Instant,
+    truncated: &mut bool,
 ) -> io::Result<bool> {
     let mut chunk = [0u8; 4096];
     let mut iterations = 0usize;
@@ -726,6 +729,9 @@ fn read_nonblocking_append(
         let n = unsafe { read(fd, chunk.as_mut_ptr().cast::<c_void>(), chunk.len()) };
         if n > 0 {
             let take = max_bytes.saturating_sub(buf.len()).min(n as usize);
+            if take < n as usize {
+                *truncated = true;
+            }
             if take > 0 {
                 buf.extend_from_slice(&chunk[..take]);
             }
@@ -747,6 +753,14 @@ fn read_nonblocking_append(
     }
 }
 
+fn terminate_command_tree(child: &mut std::process::Child) {
+    // Each bounded command leads its own process group, including shell wrappers.
+    // Kill the group before reaping its leader so late descendants cannot act.
+    unsafe { let _ = kill(-(child.id() as i32), SIGKILL); }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 pub fn run_command_timeout(
     program: &str,
     args: &[&str],
@@ -754,6 +768,7 @@ pub fn run_command_timeout(
     max_stdout_bytes: usize,
 ) -> Result<CmdOutput, String> {
     let mut child = Command::new(program)
+        .process_group(0)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -764,16 +779,14 @@ pub fn run_command_timeout(
     let stdout_pipe = match child.stdout.take() {
         Some(p) => p,
         None => {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_command_tree(&mut child);
             return Err(format!("{program}: missing stdout pipe"));
         }
     };
     let stderr_pipe = match child.stderr.take() {
         Some(p) => p,
         None => {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_command_tree(&mut child);
             return Err(format!("{program}: missing stderr pipe"));
         }
     };
@@ -781,8 +794,7 @@ pub fn run_command_timeout(
     let out_fd = stdout_pipe.as_raw_fd();
     let err_fd = stderr_pipe.as_raw_fd();
     if let Err(e) = set_fd_nonblock(out_fd).and_then(|_| set_fd_nonblock(err_fd)) {
-        let _ = child.kill();
-        let _ = child.wait();
+        terminate_command_tree(&mut child);
         return Err(format!("{program}: failed to set O_NONBLOCK: {e}"));
     }
 
@@ -790,13 +802,14 @@ pub fn run_command_timeout(
     let mut err_buf = Vec::new();
     let mut out_eof = false;
     let mut err_eof = false;
+    let mut stdout_truncated = false;
+    let mut stderr_truncated = false;
     let deadline = Instant::now() + timeout;
 
     while !out_eof || !err_eof {
         let now = Instant::now();
         if now >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_command_tree(&mut child);
             return Err(format!("{program} timed out after {}ms", timeout.as_millis()));
         }
         let rem_ms = deadline
@@ -823,8 +836,7 @@ pub fn run_command_timeout(
             if err.raw_os_error() == Some(EINTR) {
                 continue;
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_command_tree(&mut child);
             return Err(format!("{program} poll error: {err}"));
         }
         if rc == 0 {
@@ -832,25 +844,29 @@ pub fn run_command_timeout(
         }
 
         if !out_eof && pfds[0].revents != 0 {
-            match read_nonblocking_append(out_fd, &mut out_buf, max_stdout_bytes, deadline) {
+            match read_nonblocking_append(out_fd, &mut out_buf, max_stdout_bytes, deadline, &mut stdout_truncated) {
                 Ok(eof) => out_eof = eof,
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_command_tree(&mut child);
                     return Err(format!("{program} timed out after {}ms", timeout.as_millis()));
                 }
-                Err(_) => out_eof = true,
+                Err(err) => {
+                    terminate_command_tree(&mut child);
+                    return Err(format!("{program} stdout read failed: {err}"));
+                }
             }
         }
         if !err_eof && pfds[1].revents != 0 {
-            match read_nonblocking_append(err_fd, &mut err_buf, 8192, deadline) {
+            match read_nonblocking_append(err_fd, &mut err_buf, 8192, deadline, &mut stderr_truncated) {
                 Ok(eof) => err_eof = eof,
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_command_tree(&mut child);
                     return Err(format!("{program} timed out after {}ms", timeout.as_millis()));
                 }
-                Err(_) => err_eof = true,
+                Err(err) => {
+                    terminate_command_tree(&mut child);
+                    return Err(format!("{program} stderr read failed: {err}"));
+                }
             }
         }
     }
@@ -863,15 +879,13 @@ pub fn run_command_timeout(
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_command_tree(&mut child);
                     return Err(format!("{program} wait timed out after {}ms", timeout.as_millis()));
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_command_tree(&mut child);
                 return Err(format!("{program} wait failed: {e}"));
             }
         }
@@ -881,7 +895,25 @@ pub fn run_command_timeout(
         exit_code: status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&out_buf).into_owned(),
         stderr: String::from_utf8_lossy(&err_buf).into_owned(),
+        stdout_truncated,
     })
+}
+
+/// Only complete, successful command output may authorize a destructive action.
+pub fn run_command_complete(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Result<CmdOutput, String> {
+    let output = run_command_timeout(program, args, timeout, max_stdout_bytes)?;
+    if output.exit_code != 0 {
+        return Err(format!("{program} exit={}: {}", output.exit_code, output.stderr.trim()));
+    }
+    if output.stdout_truncated {
+        return Err(format!("{program} output exceeded {max_stdout_bytes} bytes"));
+    }
+    Ok(output)
 }
 
 /// Opens and retains the daemon singleton flock handle until process exit.
@@ -960,6 +992,37 @@ mod tests {
             4096,
         );
         assert!(flood.is_err(), "expected flood command to time out");
+    }
+
+    #[test]
+    fn command_timeout_terminates_descendants_too() {
+        let _g = TEST_PROC_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let pid_file = std::env::temp_dir().join(format!("sr_descendant_{}.pid", current_pid()));
+        let result = run_command_timeout(
+            "/bin/sh", &["-c", "sleep 30 & printf '%s' \"$!\" > \"$1\"; wait", "sh", pid_file.to_str().unwrap()],
+            Duration::from_millis(100), 4096,
+        );
+        assert!(result.is_err());
+        let pid = fs::read_to_string(&pid_file).unwrap().parse::<i32>().unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let running = fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok().is_some_and(|s| s.rsplit_once(") ").is_some_and(|(_, rest)| !rest.starts_with('Z')));
+        // Always clean up the baseline's leaked test child before asserting.
+        if running { let _ = send_signal(pid, SIGKILL); }
+        let _ = fs::remove_file(pid_file);
+        assert!(!running, "a timed-out command must not leave its child running");
+    }
+
+    #[test]
+    fn protection_queries_reject_failure_and_incomplete_output() {
+        let _g = TEST_PROC_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let failed = run_command_complete("/bin/sh", &["-c", "printf partial; exit 1"], Duration::from_secs(2), 32);
+        assert!(failed.is_err());
+        let clipped = run_command_complete("/bin/sh", &["-c", "printf 123456789"], Duration::from_secs(2), 8);
+        assert!(clipped.is_err());
+        let exact = run_command_complete("/bin/sh", &["-c", "printf 12345678"], Duration::from_secs(2), 8).unwrap();
+        assert_eq!(exact.stdout, "12345678");
+        assert!(!exact.stdout_truncated);
     }
 
     #[test]
