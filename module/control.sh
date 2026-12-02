@@ -1,0 +1,438 @@
+#!/system/bin/sh
+# Allowlisted JSON CLI bridge invoked by WebUI via ksu.exec (zero eval, strict args).
+case "$0" in
+    */*) _sr_self_dir=${0%/*} ;;
+    *) _sr_self_dir=. ;;
+esac
+if [ -z "${SWIPEREAPER_MODDIR:-}" ]; then
+    MODDIR=$(CDPATH='' cd -- "$_sr_self_dir" 2>/dev/null && pwd || printf '%s' "$_sr_self_dir")
+else
+    MODDIR=$SWIPEREAPER_MODDIR
+fi
+# shellcheck disable=SC1091
+. "$MODDIR/lib/common.sh"
+
+fail_json() {
+    printf '{"ok":false,"message":'
+    sr_json_quote "$1"
+    printf '}\n'
+    exit 1
+}
+
+ok_json() {
+    printf '{"ok":true,"message":'
+    sr_json_quote "$1"
+    printf '}\n'
+}
+
+if [ "${SWIPEREAPER_ALLOW_NONROOT:-0}" != "1" ] && [ "$(id -u)" != "0" ]; then
+    fail_json "需要 root 权限"
+fi
+
+sr_ensure_state_dir || fail_json "初始化配置目录失败"
+
+emit_json_string_array_lines() {
+    _sr_comma=''
+    while IFS= read -r _sr_item || [ -n "$_sr_item" ]; do
+        [ -n "$_sr_item" ] || continue
+        printf '%s' "$_sr_comma"
+        sr_json_quote "$_sr_item"
+        _sr_comma=','
+    done
+}
+
+emit_history_json() {
+    _sr_hist="$STATE/history.tsv"
+    if [ ! -r "$_sr_hist" ] || [ -L "$_sr_hist" ]; then
+        return 0
+    fi
+    _sr_comma=''
+    _sr_h_ep=""
+    _sr_h_ts=""
+    _sr_h_pkg=""
+    _sr_h_rsn=""
+    _sr_h_out=""
+    _sr_h_det=""
+    tail -n 80 "$_sr_hist" 2>/dev/null | tr -d '\r' | while IFS= read -r _sr_row || [ -n "$_sr_row" ]; do
+        [ -n "$_sr_row" ] || continue
+        sr_split_history_row "$_sr_row" || continue
+        [ -n "$_sr_h_pkg" ] || continue
+        case "$_sr_h_ep" in ''|*[!0-9]*) _sr_h_ep=0 ;; esac
+        printf '%s{"ts":%s,"time":' "$_sr_comma" "$_sr_h_ep"
+        sr_json_quote "$_sr_h_ts"
+        printf ',"pkg":'
+        sr_json_quote "$_sr_h_pkg"
+        printf ',"reason":'
+        sr_json_quote "$_sr_h_rsn"
+        printf ',"outcome":'
+        sr_json_quote "$_sr_h_out"
+        printf ',"detail":'
+        sr_json_quote "$_sr_h_det"
+        printf '}'
+        _sr_comma=','
+    done
+}
+
+emit_imes_json() {
+    _sr_raw=$(sr_read_state_raw_field protectedImes 2>/dev/null || true)
+    case "$_sr_raw" in
+        \[*\])
+            _sr_rest=${_sr_raw#\[}
+            _sr_rest=${_sr_rest%\]}
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+    _sr_out=""
+    _sr_comma=""
+    while [ -n "$_sr_rest" ]; do
+        case "$_sr_rest" in
+            *,*)
+                _sr_tok=${_sr_rest%%,*}
+                _sr_rest=${_sr_rest#*,}
+                ;;
+            *)
+                _sr_tok=$_sr_rest
+                _sr_rest=""
+                ;;
+        esac
+        _sr_tok=${_sr_tok#"${_sr_tok%%[! 	]*}"}
+        _sr_tok=${_sr_tok%"${_sr_tok##*[! 	]}"}
+        case "$_sr_tok" in
+            \"*\")
+                _sr_pkg=${_sr_tok#\"}
+                _sr_pkg=${_sr_pkg%\"}
+                if [ "$_sr_pkg" = "android" ] || sr_valid_pkg "$_sr_pkg"; then
+                    _sr_out="${_sr_out}${_sr_comma}\"${_sr_pkg}\""
+                    _sr_comma=","
+                fi
+                ;;
+        esac
+    done
+    printf '%s' "$_sr_out"
+}
+
+is_dynamically_protected() {
+    _sr_cand=$1
+    _sr_launcher=$(sr_read_state_field protectedLauncher "")
+    if [ -n "$_sr_launcher" ] && [ "$_sr_cand" = "$_sr_launcher" ]; then
+        return 0
+    fi
+    _sr_imes=$(emit_imes_json)
+    case "$_sr_imes" in
+        *"\"$_sr_cand\""*) return 0 ;;
+    esac
+    return 1
+}
+
+emit_status() {
+    _running=false
+    _pid=0
+    if sr_daemon_alive; then
+        _running=true
+        _pid=$(sr_read_pid || printf '0')
+    fi
+    _paused=false
+    [ -f "$STATE/paused" ] && _paused=true
+
+    _disabled=false
+    if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ]; then
+        _disabled=true
+    fi
+
+    _mode=$(sr_to_lower "$(sr_read_config_val MODE whitelist)")
+    case "$_mode" in whitelist|blacklist) : ;; *) _mode=whitelist ;; esac
+    _delay=$(sr_clamp_delay_ms "$(sr_read_config_val DELAY_MS 800)" 800)
+    _audio=$(sr_parse_bool "$(sr_read_config_val SKIP_ACTIVE_AUDIO true)" true)
+    _sysapps=$(sr_parse_bool "$(sr_read_config_val ALLOW_SYSTEM_APPS false)" false)
+    _loglevel=$(sr_to_lower "$(sr_read_config_val LOG_LEVEL info)")
+    case "$_loglevel" in
+        warn|warning) _loglevel=warn ;;
+        info|debug) : ;;
+        *) _loglevel=info ;;
+    esac
+    _purge=$(sr_parse_bool "$(sr_read_config_val PURGE_ON_UNINSTALL false)" false)
+
+    _stops=$(sr_read_state_field stopCount 0)
+    case "$_stops" in ''|*[!0-9]*) _stops=0 ;; esac
+    _skips=$(sr_read_state_field skippedCount 0)
+    case "$_skips" in ''|*[!0-9]*) _skips=0 ;; esac
+    _tasks=$(sr_read_state_field taskCount 0)
+    case "$_tasks" in ''|*[!0-9]*) _tasks=0 ;; esac
+    _started=$(sr_read_state_field startedAt 0)
+    case "$_started" in ''|*[!0-9]*) _started=0 ;; esac
+    _last_ev=$(sr_read_state_field lastEventAt 0)
+    case "$_last_ev" in ''|*[!0-9]*) _last_ev=0 ;; esac
+    _active_fg=$(sr_read_state_field activeFg "")
+    _last_pkg=$(sr_read_state_field lastStoppedPkg "")
+    _last_err=$(sr_read_state_field lastError "")
+    _launcher=$(sr_read_state_field protectedLauncher "")
+    _fw=$(sr_detect_framework)
+
+    printf '{"ok":true,"daemon":{"running":%s,"pid":%s,"paused":%s,"disabled":%s,"framework":' \
+        "$_running" "$_pid" "$_paused" "$_disabled"
+    sr_json_quote "$_fw"
+    printf ',"startedAt":%s,"stopCount":%s,"skippedCount":%s,"taskCount":%s,"lastEventAt":%s,"activeFg":' \
+        "$_started" "$_stops" "$_skips" "$_tasks" "$_last_ev"
+    sr_json_quote "$_active_fg"
+    printf ',"lastStoppedPkg":'
+    sr_json_quote "$_last_pkg"
+    printf ',"lastError":'
+    sr_json_quote "$_last_err"
+    printf ',"protectedLauncher":'
+    sr_json_quote "$_launcher"
+    printf ',"protectedImes":[%s]}' "$(emit_imes_json)"
+
+    printf ',"config":{"mode":'
+    sr_json_quote "$_mode"
+    printf ',"delayMs":%s,"skipActiveAudio":%s,"allowSystemApps":%s,"logLevel":' \
+        "$_delay" "$_audio" "$_sysapps"
+    sr_json_quote "$_loglevel"
+    printf ',"purgeOnUninstall":%s}' "$_purge"
+
+    printf ',"whitelist":['
+    sr_list_entries "$STATE/whitelist.txt" | emit_json_string_array_lines
+    printf '],"blacklist":['
+    sr_list_entries "$STATE/blacklist.txt" | emit_json_string_array_lines
+    printf '],"history":['
+    emit_history_json
+    printf '],"logs":['
+    if [ -r "$STATE/swipereaper.log" ] && [ ! -L "$STATE/swipereaper.log" ]; then
+        tail -n 150 "$STATE/swipereaper.log" 2>/dev/null | emit_json_string_array_lines
+    fi
+    printf ']}\n'
+}
+
+emit_apps() {
+    _mode=$(sr_to_lower "$(sr_read_config_val MODE whitelist)")
+    case "$_mode" in whitelist|blacklist) : ;; *) _mode=whitelist ;; esac
+    _sysapps=$(sr_parse_bool "$(sr_read_config_val ALLOW_SYSTEM_APPS false)" false)
+
+    _launcher=$(sr_read_state_field protectedLauncher "")
+    _imes_raw=$(emit_imes_json)
+    sr_detect_hidden_magisk >/dev/null 2>&1 || true
+
+    _wl_lines=$(sr_list_entries "$STATE/whitelist.txt")
+    _bl_lines=$(sr_list_entries "$STATE/blacklist.txt")
+    _wl_pad="|$(printf '%s\n' "$_wl_lines" | tr '\n' '|')|"
+    _bl_pad="|$(printf '%s\n' "$_bl_lines" | tr '\n' '|')|"
+    _tp_raw=$("$PM_CMD" list packages -3 2>/dev/null || true)
+    _all_raw=$("$PM_CMD" list packages 2>/dev/null || true)
+    _tp_pad="|$(printf '%s\n' "$_tp_raw" | sed -n 's/^package://p' | tr -d '\r' | tr '\n' '|')|"
+
+    printf '{"ok":true,"mode":'
+    sr_json_quote "$_mode"
+    printf ',"apps":['
+    _comma=''
+    {
+        printf '%s\n' "$_all_raw" | sed -n 's/^package://p' | tr -d '\r'
+        if [ -n "$_wl_lines" ]; then printf '%s\n' "$_wl_lines"; fi
+        if [ -n "$_bl_lines" ]; then printf '%s\n' "$_bl_lines"; fi
+    } | sort -u | while IFS= read -r _pkg; do
+        [ "$_pkg" = "android" ] || sr_valid_pkg "$_pkg" || continue
+        _tp=false
+        case "$_tp_pad" in *"|$_pkg|"*) _tp=true ;; esac
+        _wl=false
+        case "$_wl_pad" in *"|$_pkg|"*) _wl=true ;; esac
+        _bl=false
+        case "$_bl_pad" in *"|$_pkg|"*) _bl=true ;; esac
+        _core=false
+        sr_is_core_protected "$_pkg" && _core=true
+        _is_launcher=false
+        [ "$_pkg" = "$_launcher" ] && _is_launcher=true
+        _is_ime=false
+        case "$_imes_raw" in *"\"$_pkg\""*) _is_ime=true ;; esac
+
+        _target=false
+        if [ "$_core" = false ] && [ "$_is_launcher" = false ] && [ "$_is_ime" = false ]; then
+            if [ "$_mode" = whitelist ]; then
+                if [ "$_wl" = false ] && { [ "$_tp" = true ] || { [ "$_sysapps" = true ] && [ "$_bl" = true ]; }; }; then
+                    _target=true
+                fi
+            else
+                if [ "$_bl" = true ] && { [ "$_tp" = true ] || [ "$_sysapps" = true ]; }; then
+                    _target=true
+                fi
+            fi
+        fi
+
+        printf '%s{"pkg":"%s","thirdParty":%s,"whitelisted":%s,"blacklisted":%s,"coreProtected":%s,"defaultLauncher":%s,"activeIme":%s,"target":%s}' \
+            "$_comma" "$_pkg" "$_tp" "$_wl" "$_bl" "$_core" "$_is_launcher" "$_is_ime" "$_target"
+        _comma=','
+    done
+    printf ']}\n'
+}
+
+CMD=${1:-}
+case "$CMD" in
+    status)
+        [ "$#" -eq 1 ] || fail_json "参数数量错误"
+        emit_status
+        ;;
+    apps)
+        [ "$#" -eq 1 ] || fail_json "参数数量错误"
+        emit_apps
+        ;;
+    toggle-pause)
+        [ "$#" -eq 1 ] || fail_json "参数数量错误"
+        if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ]; then
+            fail_json "模块已禁用或待卸载"
+        fi
+        sr_daemon_alive || fail_json "守护进程未运行，请先启动守护进程"
+        sr_lock_acquire || fail_json "配置锁忙，请重试"
+        sr_daemon_alive || { sr_lock_release; fail_json "守护进程未运行，请先启动守护进程"; }
+        if [ -f "$STATE/paused" ]; then
+            rm -f "$STATE/paused"
+            sr_signal_daemon HUP 2>/dev/null || true
+            sr_lock_release
+            ok_json "已恢复划卡自动强停"
+        else
+            sr_atomic_write_text "$STATE/paused" "1" 600 || { sr_lock_release; fail_json "写入暂停状态失败"; }
+            sr_signal_daemon HUP 2>/dev/null || true
+            sr_lock_release
+            ok_json "已暂停划卡自动强停"
+        fi
+        ;;
+    start-daemon)
+        [ "$#" -eq 1 ] || fail_json "参数数量错误"
+        if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ]; then
+            fail_json "模块已禁用或待卸载"
+        fi
+        sr_lock_acquire || fail_json "配置锁忙，请重试"
+        if sr_daemon_alive; then
+            sr_lock_release
+            ok_json "守护进程已在运行"
+        else
+            rm -f "$STATE/paused"
+            if sr_start_daemon_bg; then
+                sr_lock_release
+                ok_json "守护进程已启动"
+            else
+                sr_lock_release
+                fail_json "启动守护进程失败"
+            fi
+        fi
+        ;;
+    restart-daemon)
+        [ "$#" -eq 1 ] || fail_json "参数数量错误"
+        if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ]; then
+            fail_json "模块已禁用或待卸载"
+        fi
+        sr_lock_acquire || fail_json "配置锁忙，请重试"
+        sr_stop_daemon
+        if sr_start_daemon_bg; then
+            sr_lock_release
+            ok_json "守护进程已重启"
+        else
+            sr_lock_release
+            fail_json "重启守护进程失败"
+        fi
+        ;;
+    set-config)
+        [ "$#" -eq 3 ] || fail_json "参数数量错误"
+        _key=$2
+        _val=$3
+        case "$_key" in
+            MODE)
+                case "$_val" in whitelist|blacklist) : ;; *) fail_json "MODE 必须为 whitelist 或 blacklist" ;; esac
+                ;;
+            DELAY_MS)
+                case "$_val" in ''|*[!0-9]*) fail_json "DELAY_MS 必须为整数" ;; esac
+                if [ "$_val" -lt 100 ] || [ "$_val" -gt 30000 ]; then
+                    fail_json "DELAY_MS 范围须在 100–30000 毫秒之间"
+                fi
+                ;;
+            SKIP_ACTIVE_AUDIO|ALLOW_SYSTEM_APPS|PURGE_ON_UNINSTALL)
+                case "$_val" in true|false) : ;; *) fail_json "$_key 必须为 true 或 false" ;; esac
+                ;;
+            LOG_LEVEL)
+                case "$_val" in warn|info|debug) : ;; *) fail_json "LOG_LEVEL 必须为 warn / info / debug" ;; esac
+                ;;
+            *)
+                fail_json "不支持的配置项"
+                ;;
+        esac
+        sr_lock_acquire || fail_json "配置锁忙，请重试"
+        sr_write_config_val "$_key" "$_val" || { sr_lock_release; fail_json "写入配置失败"; }
+        sr_signal_daemon HUP 2>/dev/null || true
+        sr_lock_release
+        ok_json "配置已保存并热重载"
+        ;;
+    list-toggle|list-add|list-remove)
+        [ "$#" -eq 3 ] || fail_json "参数数量错误"
+        _list_name=$2
+        _pkg=$3
+        case "$_list_name" in
+            whitelist) _list_file="$STATE/whitelist.txt" ;;
+            blacklist) _list_file="$STATE/blacklist.txt" ;;
+            *) fail_json "名单类型必须为 whitelist 或 blacklist" ;;
+        esac
+        sr_valid_pkg "$_pkg" || fail_json "包名格式无效"
+        sr_lock_acquire || fail_json "名单锁忙，请重试"
+        _msg="已更新"
+        case "$CMD" in
+            list-toggle)
+                if sr_list_contains "$_list_file" "$_pkg"; then
+                    sr_list_remove "$_list_file" "$_pkg" || { sr_lock_release; fail_json "更新名单失败"; }
+                    _msg="已从 ${_list_name} 移除 ${_pkg}"
+                else
+                    if sr_is_core_protected "$_pkg" || is_dynamically_protected "$_pkg"; then
+                        sr_lock_release
+                        fail_json "受保护的系统核心、桌面、输入法或 Root 管理器不可加入名单"
+                    fi
+                    sr_list_add "$_list_file" "$_pkg" || { sr_lock_release; fail_json "更新名单失败"; }
+                    _msg="已将 ${_pkg} 加入 ${_list_name}"
+                fi
+                ;;
+            list-add)
+                if sr_is_core_protected "$_pkg" || is_dynamically_protected "$_pkg"; then
+                    sr_lock_release
+                    fail_json "受保护的系统核心、桌面、输入法或 Root 管理器不可加入名单"
+                fi
+                sr_list_add "$_list_file" "$_pkg" || { sr_lock_release; fail_json "写入名单失败"; }
+                _msg="已添加 ${_pkg} 到 ${_list_name}"
+                ;;
+            list-remove)
+                sr_list_remove "$_list_file" "$_pkg" || { sr_lock_release; fail_json "移除失败"; }
+                _msg="已从 ${_list_name} 移除 ${_pkg}"
+                ;;
+        esac
+        sr_signal_daemon HUP 2>/dev/null || true
+        sr_lock_release
+        ok_json "$_msg"
+        ;;
+    clear-logs)
+        [ "$#" -eq 1 ] || fail_json "参数数量错误"
+        sr_lock_acquire || fail_json "日志锁忙，请重试"
+        if _sr_has_flock; then
+            sr_io_lock_acquire || { sr_lock_release; fail_json "日志锁忙，请重试"; }
+        fi
+        if ! sr_atomic_write_text "$STATE/swipereaper.log" "" 600 || ! sr_atomic_write_text "$STATE/history.tsv" "" 600; then
+            sr_io_lock_release
+            sr_lock_release
+            fail_json "清空日志或历史记录失败"
+        fi
+        sr_io_lock_release
+        sr_lock_release
+        ok_json "日志与历史记录已清空"
+        ;;
+    reset-config)
+        [ "$#" -eq 1 ] || fail_json "参数数量错误"
+        sr_lock_acquire || fail_json "配置锁忙，请重试"
+        if [ ! -r "$MODDIR/defaults/config.conf" ]; then
+            sr_lock_release
+            fail_json "默认配置文件缺失"
+        fi
+        sr_atomic_copy_file "$MODDIR/defaults/config.conf" "$STATE/config.conf" 600 || {
+            sr_lock_release
+            fail_json "恢复默认策略失败"
+        }
+        sr_signal_daemon HUP 2>/dev/null || true
+        sr_lock_release
+        ok_json "已恢复默认策略配置"
+        ;;
+    *)
+        fail_json "支持的命令: status | apps | toggle-pause | start-daemon | restart-daemon | set-config | list-toggle | list-add | list-remove | clear-logs | reset-config"
+        ;;
+esac

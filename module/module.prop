@@ -1,0 +1,6 @@
+id=swipereaper
+name=SwipeReaper
+version=v1.0.0
+versionCode=10000
+author=CyberNova
+description=轻量级事件驱动划卡即停守护模块：监听 Recents 划卡移除事件并延迟自动强停后台应用，兼容 Magisk / KernelSU / APatch

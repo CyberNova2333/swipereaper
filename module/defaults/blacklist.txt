@@ -1,0 +1,3 @@
+# SwipeReaper 黑名单（每行一个包名，支持 # 注释）
+# 1) 在 MODE=blacklist 模式下，仅此名单中的应用会在划卡后被强停。
+# 2) 在 MODE=whitelist 且 ALLOW_SYSTEM_APPS=true 时，此名单中的系统应用也会在划卡后被强停。

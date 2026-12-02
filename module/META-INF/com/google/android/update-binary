@@ -1,0 +1,41 @@
+#!/sbin/sh
+# Standard Magisk / KernelSU / APatch zip installer bridge.
+#################
+# Initialization
+#################
+
+umask 022
+
+OUTFD=${2:-}
+# Used by /data/adb/magisk/util_functions.sh
+# shellcheck disable=SC2034
+ZIPFILE=${3:-}
+
+ui_print() {
+    if [ -n "$OUTFD" ] && [ -e "/proc/self/fd/$OUTFD" ]; then
+        printf 'ui_print %s\nui_print\n' "$1" > "/proc/self/fd/$OUTFD"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+require_new_magisk() {
+    ui_print "*******************************"
+    ui_print " Please install Magisk v20.4+! "
+    ui_print "*******************************"
+    exit 1
+}
+
+mount /data 2>/dev/null || true
+
+if [ -f /data/adb/magisk/util_functions.sh ]; then
+    # Running inside Magisk recovery/app installer environment
+    # shellcheck disable=SC1091
+    . /data/adb/magisk/util_functions.sh
+    [ "${MAGISK_VER_CODE:-0}" -ge 20400 ] 2>/dev/null || require_new_magisk
+    install_module
+    exit 0
+fi
+
+ui_print "! Please install SwipeReaper via Magisk v20.4+, KernelSU, or APatch Manager."
+exit 1

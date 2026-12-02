@@ -1,0 +1,5 @@
+# SwipeReaper 白名单（MODE=whitelist 时生效，每行一个包名，支持 # 注释）
+# 列入此名单的应用在划掉最近任务卡片后不会被自动强停。
+# 示例（如需保留微信/QQ通知，可取消对应行的注释）：
+# com.tencent.mm
+# com.tencent.mobileqq
