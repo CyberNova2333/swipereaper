@@ -1,0 +1,1377 @@
+import {
+  call as defaultCall,
+  enrichAppLabels,
+  isCoreProtectedPackage,
+  isValidPackageName,
+} from './api.mjs';
+
+const LOG_ALERT_RE = /(error|fail|failed|timeout|warn|警告|失败|异常|超时)/i;
+const LOG_ERROR_RE = /(error|fail|failed|失败|异常)/i;
+const LOG_WARN_RE = /(warn|timeout|reconnect|警告|超时|重连)/i;
+const THEME_STORAGE_KEY = 'swipereaper_ui_theme';
+const VALID_THEME_PREFS = new Set(['auto', 'light', 'dark']);
+const PAGE_SIZE = 200;
+
+function hslToRgb(h, s, l) {
+  const hue = ((h % 360) + 360) % 360;
+  const sat = Math.max(0, Math.min(1, s));
+  const lig = Math.max(0, Math.min(1, l));
+  const c = (1 - Math.abs(2 * lig - 1)) * sat;
+  const x = c * (1 - Math.abs(((hue / 60) % 2) - 1));
+  const m = lig - c / 2;
+  let r1 = 0; let g1 = 0; let b1 = 0;
+  if (hue < 60) { r1 = c; g1 = x; }
+  else if (hue < 120) { r1 = x; g1 = c; }
+  else if (hue < 180) { g1 = c; b1 = x; }
+  else if (hue < 240) { g1 = x; b1 = c; }
+  else if (hue < 300) { r1 = x; b1 = c; }
+  else { r1 = c; b1 = x; }
+  return [(r1 + m) * 255, (g1 + m) * 255, (b1 + m) * 255];
+}
+
+function parseAlpha(raw) {
+  if (raw === undefined || raw === null || raw === '') return 1;
+  const s = String(raw).trim();
+  if (s.endsWith('%')) {
+    const pct = Number(s.slice(0, -1));
+    return Number.isFinite(pct) ? pct / 100 : 1;
+  }
+  const n = Number(s);
+  return Number.isFinite(n) ? n : 1;
+}
+
+export function parseColorLuminance(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  const s = raw.trim().toLowerCase();
+  if (!s || s === 'transparent') return null;
+
+  let r; let g; let b;
+  const hex = s.match(/^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/);
+  if (hex) {
+    const h = hex[1];
+    if (h.length === 3 || h.length === 4) {
+      if (h.length === 4 && parseInt(h[3] + h[3], 16) === 0) return null;
+      r = parseInt(h[0] + h[0], 16);
+      g = parseInt(h[1] + h[1], 16);
+      b = parseInt(h[2] + h[2], 16);
+    } else {
+      if (h.length === 8 && parseInt(h.slice(6, 8), 16) === 0) return null;
+      r = parseInt(h.slice(0, 2), 16);
+      g = parseInt(h.slice(2, 4), 16);
+      b = parseInt(h.slice(4, 6), 16);
+    }
+  } else {
+    const rgb = s.match(
+      /^rgba?\(\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)(?:\s*[,/]\s*([\d.%]+))?\s*\)$/,
+    );
+    if (rgb) {
+      if (parseAlpha(rgb[4]) <= 0) return null;
+      r = Number(rgb[1]);
+      g = Number(rgb[2]);
+      b = Number(rgb[3]);
+    } else {
+      const hsl = s.match(
+        /^hsla?\(\s*(-?\d+(?:\.\d+)?)(?:deg)?\s*[,\s]\s*(\d+(?:\.\d+)?)%\s*[,\s]\s*(\d+(?:\.\d+)?)%(?:\s*[,/]\s*([\d.%]+))?\s*\)$/,
+      );
+      if (!hsl) return null;
+      if (parseAlpha(hsl[4]) <= 0) return null;
+      [r, g, b] = hslToRgb(Number(hsl[1]), Number(hsl[2]) / 100, Number(hsl[3]) / 100);
+    }
+  }
+  if (![r, g, b].every(n => Number.isFinite(n) && n >= 0 && n <= 255)) return null;
+  return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+}
+
+function resolveColorViaProbe(doc, rawColor) {
+  if (!rawColor || !doc?.createElement || !doc?.body?.appendChild || !doc?.body?.removeChild) {
+    return null;
+  }
+  if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return null;
+  let probe = null;
+  try {
+    probe = doc.createElement('span');
+    if (!probe.style) return null;
+    probe.style.display = 'none';
+    probe.style.color = rawColor;
+    doc.body.appendChild(probe);
+    const resolved = window.getComputedStyle(probe).color;
+    return parseColorLuminance(resolved);
+  } catch {
+    return null;
+  } finally {
+    if (probe && probe.parentNode === doc.body) {
+      try {
+        doc.body.removeChild(probe);
+      } catch {
+        // Ignore cleanup failure in mock DOMs.
+      }
+    }
+  }
+}
+
+function readThemePolarityFromProps(doc, props) {
+  try {
+    if (typeof window === 'undefined' || !doc?.documentElement || typeof window.getComputedStyle !== 'function') {
+      return '';
+    }
+    const cs = window.getComputedStyle(doc.documentElement);
+    for (const prop of props) {
+      const raw = cs.getPropertyValue(prop);
+      if (!raw || !raw.trim()) continue;
+      let lum = parseColorLuminance(raw);
+      if (lum === null) lum = resolveColorViaProbe(doc, raw.trim());
+      if (lum !== null) return lum < 0.45 ? 'dark' : 'light';
+    }
+  } catch {
+    // Ignore unsupported CSSOM environments.
+  }
+  return '';
+}
+
+function hasCssProp(doc, prop) {
+  try {
+    if (typeof window === 'undefined' || !doc?.documentElement || typeof window.getComputedStyle !== 'function') {
+      return false;
+    }
+    return Boolean(window.getComputedStyle(doc.documentElement).getPropertyValue(prop).trim());
+  } catch {
+    return false;
+  }
+}
+
+function detectMediaTheme() {
+  try {
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      if (window.matchMedia('(prefers-color-scheme: dark)').matches) return 'dark';
+      if (window.matchMedia('(prefers-color-scheme: light)').matches) return 'light';
+    }
+  } catch {
+    // Ignore headless environments.
+  }
+  return '';
+}
+
+export function resolveEffectiveTheme(pref, mediaHint, hostHint, preferLiveMedia = false) {
+  if (pref === 'dark' || pref === 'light') return pref;
+  if (mediaHint === 'dark') return 'dark';
+  if (preferLiveMedia && mediaHint === 'light') return 'light';
+  if (hostHint === 'dark' || hostHint === 'light') return hostHint;
+  if (mediaHint === 'light') return 'light';
+  return 'light';
+}
+
+export function formatClock(epochSec) {
+  if (!Number.isFinite(epochSec) || epochSec <= 0) return '—';
+  const date = new Date(epochSec * 1000);
+  const pad = n => String(n).padStart(2, '0');
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+export function classifyLogLine(line) {
+  if (LOG_ERROR_RE.test(line)) return 'error';
+  if (LOG_WARN_RE.test(line)) return 'warn';
+  return 'info';
+}
+
+export function filterLogs(lines, query = '', errorsOnly = false) {
+  const needle = String(query || '').trim().toLowerCase();
+  const list = Array.isArray(lines) ? lines : [];
+  const out = [];
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const line = String(list[i] ?? '');
+    if (errorsOnly && !LOG_ALERT_RE.test(line)) continue;
+    if (needle && !line.toLowerCase().includes(needle)) continue;
+    out.push(line);
+  }
+  return out;
+}
+
+export function formatOutcome(outcome, detail = '') {
+  if (outcome === 'stopped') return { label: '已强停', tone: 'ok' };
+  if (outcome === 'error') {
+    return { label: detail ? `强停失败 · ${detail}` : '强停失败', tone: 'bad' };
+  }
+  const detailMap = {
+    paused: '已暂停',
+    foreground: '位于前台',
+    'foreground-dumpsys': '位于前台',
+    'active-audio': '正在播放音频',
+    'core-protected': '核心保护',
+    'default-launcher': '默认桌面',
+    'active-ime': '启用输入法',
+    whitelisted: '白名单豁免',
+    'not-blacklisted': '不在黑名单',
+    'system-app-protected': '系统应用保护',
+  };
+  return {
+    label: detailMap[detail] ? `已跳过 · ${detailMap[detail]}` : detail ? `已跳过 · ${detail}` : '已跳过',
+    tone: 'neutral',
+  };
+}
+
+function isAppCheckedForFilter(app, listKey) {
+  if (listKey === 'whitelist') {
+    return app.thirdParty ? Boolean(app.whitelisted) : Boolean(app.blacklisted || app.whitelisted);
+  }
+  return Boolean(app.blacklisted);
+}
+
+export function filterApps(apps, query = '', filterMode = 'all', listKey = 'whitelist', labels = new Map()) {
+  const needle = String(query || '').trim().toLowerCase();
+  const list = Array.isArray(apps) ? apps : [];
+  const out = list.filter(app => {
+    const checked = isAppCheckedForFilter(app, listKey);
+    if (filterMode === 'checked' && !checked) return false;
+    if (filterMode === 'thirdParty' && !app.thirdParty) return false;
+    if (filterMode === 'system' && app.thirdParty) return false;
+    if (needle) {
+      const label = (labels.get(app.pkg) || '').toLowerCase();
+      if (!app.pkg.toLowerCase().includes(needle) && !label.includes(needle)) return false;
+    }
+    return true;
+  });
+
+  out.sort((a, b) => {
+    const aChecked = isAppCheckedForFilter(a, listKey);
+    const bChecked = isAppCheckedForFilter(b, listKey);
+    if (aChecked !== bChecked) return aChecked ? -1 : 1;
+    if (a.thirdParty !== b.thirdParty) return a.thirdParty ? -1 : 1;
+    return a.pkg < b.pkg ? -1 : a.pkg > b.pkg ? 1 : 0;
+  });
+  return out;
+}
+
+export function reconcileAppsWithStatus(appsData, status) {
+  const wlSet = new Set(status?.whitelist || []);
+  const blSet = new Set(status?.blacklist || []);
+  const launcher = status?.daemon?.protectedLauncher || '';
+  const imeSet = new Set(status?.daemon?.protectedImes || []);
+  const mode = status?.config?.mode || 'whitelist';
+  const allowSys = Boolean(status?.config?.allowSystemApps);
+
+  const computeTarget = (thirdParty, wl, bl, locked) => {
+    if (locked) return false;
+    if (mode === 'whitelist') {
+      return !wl && (thirdParty || (allowSys && bl));
+    }
+    return bl && (thirdParty || allowSys);
+  };
+
+  if (!appsData?.apps) {
+    const union = Array.from(new Set([...wlSet, ...blSet]));
+    return union.map(pkg => {
+      const coreProtected = isCoreProtectedPackage(pkg);
+      const defaultLauncher = Boolean(launcher && pkg === launcher);
+      const activeIme = imeSet.has(pkg);
+      const whitelisted = wlSet.has(pkg);
+      const blacklisted = blSet.has(pkg);
+      const thirdParty = !coreProtected;
+      const locked = coreProtected || defaultLauncher || activeIme;
+      return {
+        pkg,
+        thirdParty,
+        whitelisted,
+        blacklisted,
+        coreProtected,
+        defaultLauncher,
+        activeIme,
+        target: computeTarget(thirdParty, whitelisted, blacklisted, locked),
+      };
+    });
+  }
+
+  return appsData.apps.map(app => {
+    const whitelisted = status ? wlSet.has(app.pkg) : Boolean(app.whitelisted);
+    const blacklisted = status ? blSet.has(app.pkg) : Boolean(app.blacklisted);
+    const coreProtected = Boolean(app.coreProtected || isCoreProtectedPackage(app.pkg));
+    const defaultLauncher = status ? Boolean(launcher && app.pkg === launcher) : Boolean(app.defaultLauncher);
+    const activeIme = status ? imeSet.has(app.pkg) : Boolean(app.activeIme);
+    const locked = coreProtected || defaultLauncher || activeIme;
+    return {
+      ...app,
+      whitelisted,
+      blacklisted,
+      coreProtected,
+      defaultLauncher,
+      activeIme,
+      target: computeTarget(app.thirdParty, whitelisted, blacklisted, locked),
+    };
+  });
+}
+
+export function resolveAppRowState(app, mode, allowSys, lockedUi) {
+  const locked = Boolean(app.coreProtected || app.defaultLauncher || app.activeIme);
+  let listKey = mode;
+  let checked = mode === 'whitelist' ? Boolean(app.whitelisted) : Boolean(app.blacklisted);
+  let actionMode = 'toggle';
+  let switchDisabled = lockedUi;
+  let ariaLabel = '';
+
+  if (mode === 'whitelist') {
+    if (app.thirdParty) {
+      listKey = 'whitelist';
+      checked = Boolean(app.whitelisted);
+      actionMode = checked && locked ? 'remove' : 'toggle';
+      switchDisabled = lockedUi || (!checked && locked);
+      ariaLabel = `${checked ? '移出' : '加入'}白名单 ${app.pkg}`;
+    } else if (app.whitelisted) {
+      // Allow cleaning up system apps placed in whitelist.txt so blacklist overrides can apply.
+      listKey = 'whitelist';
+      checked = true;
+      actionMode = 'remove';
+      switchDisabled = lockedUi;
+      ariaLabel = `移出白名单 ${app.pkg}`;
+    } else {
+      listKey = 'blacklist';
+      checked = Boolean(app.blacklisted);
+      actionMode = checked && locked ? 'remove' : 'toggle';
+      switchDisabled = lockedUi || (locked ? !checked : (!allowSys && !checked));
+      ariaLabel = `${checked ? '移出' : '加入'}系统强停黑名单 ${app.pkg}`;
+    }
+  } else {
+    listKey = 'blacklist';
+    checked = Boolean(app.blacklisted);
+    actionMode = checked && locked ? 'remove' : 'toggle';
+    switchDisabled = lockedUi || (!checked && locked);
+    ariaLabel = `${checked ? '移出' : '加入'}黑名单 ${app.pkg}`;
+  }
+
+  return { locked, listKey, checked, actionMode, switchDisabled, ariaLabel };
+}
+
+function createEl(doc, tag, className, text) {
+  const el = doc.createElement(tag);
+  if (className) el.className = className;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+
+function createPill(doc, text, tone = 'neutral') {
+  return createEl(doc, 'span', `pill pill-${tone}`, text);
+}
+
+async function copyText(doc, text) {
+  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const area = doc.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.style.position = 'fixed';
+  area.style.opacity = '0';
+  doc.body.appendChild(area);
+  area.select();
+  const ok = typeof doc.execCommand === 'function' ? doc.execCommand('copy') : false;
+  doc.body.removeChild(area);
+  if (!ok) throw new Error('剪贴板写入失败');
+}
+
+export function mountApp(doc, apiCall = defaultCall, options = {}) {
+  const autoPollMs = Number.isFinite(options.autoPollMs) ? options.autoPollMs : 15000;
+  const nowFn = options.nowSec || (() => Math.floor(Date.now() / 1000));
+
+  const els = {
+    connectionPill: doc.getElementById('connection-pill'),
+    themeBtn: doc.getElementById('btn-theme'),
+    themeSegBtns: Array.from(doc.querySelectorAll('.theme-seg-btn')),
+    themeModeHint: doc.getElementById('theme-mode-hint'),
+    refreshBtn: doc.getElementById('refresh'),
+    errorBanner: doc.getElementById('error-banner'),
+    heroCard: doc.getElementById('hero-card'),
+    statusDot: doc.getElementById('status-dot'),
+    daemonStatus: doc.getElementById('daemon-status'),
+    daemonPid: doc.getElementById('daemon-pid'),
+    daemonFw: doc.getElementById('daemon-fw'),
+    daemonMessage: doc.getElementById('daemon-message'),
+    btnStart: doc.getElementById('btn-start'),
+    btnPause: doc.getElementById('btn-pause'),
+    stopCount: doc.getElementById('stop-count'),
+    skippedCount: doc.getElementById('skipped-count'),
+    listCountLabel: doc.getElementById('list-count-label'),
+    listCount: doc.getElementById('list-count'),
+    activeModeFoot: doc.getElementById('active-mode-foot'),
+    updatedAt: doc.getElementById('updated-at'),
+    appsListTitle: doc.getElementById('apps-list-title'),
+    appsModeHint: doc.getElementById('apps-mode-hint'),
+    reloadAppsBtn: doc.getElementById('reload-apps'),
+    appSearch: doc.getElementById('app-search'),
+    appFilterChips: Array.from(doc.querySelectorAll('.app-filter-chip')),
+    manualPkgForm: doc.getElementById('manual-pkg-form'),
+    manualPkgList: doc.getElementById('manual-pkg-list'),
+    manualPkgInput: doc.getElementById('manual-pkg-input'),
+    manualPkgAdd: doc.getElementById('manual-pkg-add'),
+    appsList: doc.getElementById('apps-list'),
+    appsPagination: doc.getElementById('apps-pagination'),
+    historyCount: doc.getElementById('history-count'),
+    historyList: doc.getElementById('history-list'),
+    logCount: doc.getElementById('log-count'),
+    copyLogsBtn: doc.getElementById('copy-logs'),
+    clearLogsBtn: doc.getElementById('clear-logs'),
+    clearHint: doc.getElementById('clear-hint'),
+    logSearch: doc.getElementById('log-search'),
+    logErrorsOnly: doc.getElementById('log-errors-only'),
+    logs: doc.getElementById('logs'),
+    modeSegBtns: Array.from(doc.querySelectorAll('.mode-seg-btn')),
+    delayForm: doc.getElementById('delay-form'),
+    delayInput: doc.getElementById('delay-input'),
+    saveDelayBtn: doc.getElementById('save-delay'),
+    delayPresetBtns: Array.from(doc.querySelectorAll('.chip-btn[data-delay]')),
+    switchSkipAudio: doc.getElementById('switch-skip-audio'),
+    switchAllowSystem: doc.getElementById('switch-allow-system'),
+    switchPurgeUninstall: doc.getElementById('switch-purge-uninstall'),
+    logLevelChips: Array.from(doc.querySelectorAll('.log-level-chip')),
+    protectedSummary: doc.getElementById('protected-summary'),
+    btnRestartDaemon: doc.getElementById('btn-restart-daemon'),
+    btnResetConfig: doc.getElementById('btn-reset-config'),
+    resetHint: doc.getElementById('reset-hint'),
+    tabBtns: Array.from(doc.querySelectorAll('.tab-btn')),
+    tabPanels: Array.from(doc.querySelectorAll('.panel')),
+    tabAppsBadge: doc.getElementById('tab-apps-badge'),
+    tabLogsBadge: doc.getElementById('tab-logs-badge'),
+    toast: doc.getElementById('toast'),
+  };
+
+  const state = {
+    status: null,
+    appsData: null,
+    appLabels: new Map(),
+    appFilter: 'all',
+    appsPageLimit: PAGE_SIZE,
+    busy: false,
+    syncing: false,
+    syncInFlight: false,
+    appsLoading: false,
+    activeTab: 'panel-apps',
+    clearArmed: false,
+    resetArmed: false,
+    lastSyncSec: 0,
+    themePref: 'auto',
+    mediaLiveChanged: false,
+    lastSyncedMode: '',
+    lastProtectedSig: '',
+    lastAppsSig: '',
+    lastHistorySig: '',
+    lastLogsSig: '',
+  };
+
+  let clearArmTimer = null;
+  let resetArmTimer = null;
+  let toastTimer = null;
+  let pollTimer = null;
+  let appSearchTimer = null;
+  let logSearchTimer = null;
+  let labelAbortController = null;
+  let destroyed = false;
+
+  function loadThemePref() {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+        if (VALID_THEME_PREFS.has(stored)) state.themePref = stored;
+      }
+    } catch {
+      // Ignore storage failures.
+    }
+  }
+
+  function saveThemePref(next) {
+    if (!VALID_THEME_PREFS.has(next)) return;
+    state.themePref = next;
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(THEME_STORAGE_KEY, next);
+      }
+    } catch {
+      // Ignore storage failures.
+    }
+  }
+
+  function applyTheme(announce = false) {
+    const camelHint = readThemePolarityFromProps(doc, [
+      '--background',
+      '--surface',
+      '--surfaceContainer',
+      '--tonalSurface',
+    ]);
+    const hostHint =
+      camelHint || readThemePolarityFromProps(doc, ['--md-sys-color-background', '--md-sys-color-surface']);
+    const resolved = resolveEffectiveTheme(state.themePref, detectMediaTheme(), hostHint, state.mediaLiveChanged);
+    const hasCamelTokens = Boolean(camelHint) || hasCssProp(doc, '--primary');
+    const monetActive = Boolean(hostHint && hostHint === resolved && hasCamelTokens);
+
+    if (doc.documentElement) {
+      if (doc.documentElement.dataset) {
+        doc.documentElement.dataset.theme = resolved;
+        doc.documentElement.dataset.themePref = state.themePref;
+        doc.documentElement.dataset.monet = monetActive ? '1' : '0';
+      }
+      if (doc.documentElement.style) doc.documentElement.style.colorScheme = resolved;
+    }
+
+    if (els.themeBtn) {
+      const prefLabel = state.themePref === 'auto'
+        ? `跟随系统（当前${resolved === 'dark' ? '深色' : '浅色'}）`
+        : state.themePref === 'dark' ? '深色模式' : '浅色模式';
+      els.themeBtn.setAttribute('aria-label', `切换明暗主题（当前：${prefLabel}）`);
+      els.themeBtn.setAttribute('title', `主题：${prefLabel}`);
+      if (typeof els.themeBtn.querySelectorAll === 'function') {
+        for (const svg of els.themeBtn.querySelectorAll('[data-theme-icon]')) {
+          svg.hidden = svg.dataset?.themeIcon !== state.themePref;
+        }
+      }
+    }
+
+    for (const seg of els.themeSegBtns) {
+      const active = seg.dataset?.themeOption === state.themePref;
+      seg.classList.toggle('is-active', active);
+      seg.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+
+    if (els.themeModeHint) {
+      els.themeModeHint.textContent = state.themePref === 'auto'
+        ? `跟随系统或宿主主题（当前${resolved === 'dark' ? '深色' : '浅色'}）`
+        : state.themePref === 'dark' ? '已固定深色' : '已固定浅色';
+    }
+
+    if (announce) {
+      showToast(state.themePref === 'auto'
+        ? `主题：跟随系统（当前${resolved === 'dark' ? '深色' : '浅色'}）`
+        : state.themePref === 'dark' ? '主题：已切换为深色模式' : '主题：已切换为浅色模式');
+    }
+    return resolved;
+  }
+
+  function showToast(message, tone = 'neutral') {
+    if (!els.toast) return;
+    clearTimeout(toastTimer);
+    els.toast.textContent = message;
+    els.toast.dataset.tone = tone;
+    els.toast.setAttribute('role', tone === 'error' ? 'alert' : 'status');
+    els.toast.setAttribute('aria-live', tone === 'error' ? 'assertive' : 'polite');
+    els.toast.hidden = false;
+    toastTimer = setTimeout(() => {
+      els.toast.hidden = true;
+    }, 2800);
+  }
+
+  function setError(message) {
+    if (!els.errorBanner) return;
+    if (!message) {
+      els.errorBanner.hidden = true;
+      els.errorBanner.textContent = '';
+      return;
+    }
+    els.errorBanner.textContent = message;
+    els.errorBanner.hidden = false;
+  }
+
+  function isUiLocked() {
+    return state.busy || state.syncInFlight || state.appsLoading;
+  }
+
+  function updateControlsAvailability() {
+    const ready = Boolean(state.status);
+    const locked = isUiLocked();
+    const running = Boolean(state.status?.daemon?.running);
+    const disabled = Boolean(state.status?.daemon?.disabled);
+
+    els.refreshBtn.disabled = locked;
+    els.refreshBtn.classList.toggle('is-spinning', state.syncing || state.appsLoading);
+    els.btnStart.hidden = !ready || running || disabled;
+    els.btnStart.disabled = !ready || locked || running || disabled;
+    els.btnPause.disabled = !ready || locked || !running || disabled;
+    els.reloadAppsBtn.disabled = !ready || locked;
+    if (els.manualPkgList) els.manualPkgList.disabled = !ready || locked;
+    els.manualPkgInput.disabled = !ready || locked;
+    els.manualPkgAdd.disabled = !ready || locked;
+    els.clearLogsBtn.disabled = !ready || locked;
+    els.delayInput.disabled = !ready || locked;
+    els.saveDelayBtn.disabled = !ready || locked;
+    for (const c of els.delayPresetBtns) c.disabled = !ready || locked;
+    for (const b of els.modeSegBtns) b.disabled = !ready || locked;
+    for (const c of els.logLevelChips) c.disabled = !ready || locked;
+    els.switchSkipAudio.disabled = !ready || locked;
+    els.switchAllowSystem.disabled = !ready || locked;
+    els.switchPurgeUninstall.disabled = !ready || locked;
+    els.btnRestartDaemon.disabled = !ready || locked || disabled;
+    els.btnResetConfig.disabled = !ready || locked;
+
+    const loadMoreBtn = els.appsPagination?.querySelector?.('#apps-load-more') || doc.getElementById('apps-load-more');
+    if (loadMoreBtn) loadMoreBtn.disabled = locked;
+
+    for (const sw of els.appsList.querySelectorAll('.switch')) {
+      sw.disabled = locked || sw.dataset.lockedDisabled === '1';
+    }
+  }
+
+  function switchTab(panelId) {
+    state.activeTab = panelId;
+    for (const btn of els.tabBtns) {
+      const selected = btn.getAttribute('aria-controls') === panelId;
+      btn.setAttribute('aria-selected', selected ? 'true' : 'false');
+      btn.classList.toggle('is-active', selected);
+      btn.tabIndex = selected ? 0 : -1;
+    }
+    for (const panel of els.tabPanels) {
+      panel.hidden = panel.id !== panelId;
+    }
+  }
+
+  function renderConsole(data) {
+    const { daemon, config, whitelist, blacklist } = data;
+    const isWhitelist = config.mode === 'whitelist';
+    const activeList = isWhitelist ? whitelist : blacklist;
+
+    els.connectionPill.dataset.state = 'ok';
+    els.connectionPill.textContent = '已连接';
+
+    if (daemon.disabled) {
+      els.statusDot.dataset.state = 'bad';
+      if (els.heroCard) els.heroCard.dataset.tone = 'bad';
+      els.daemonStatus.textContent = '模块已禁用';
+      els.daemonMessage.textContent = '请先在 Root 管理器中启用 SwipeReaper 模块';
+    } else if (!daemon.running) {
+      els.statusDot.dataset.state = 'bad';
+      if (els.heroCard) els.heroCard.dataset.tone = 'bad';
+      els.daemonStatus.textContent = '守护未启动';
+      els.daemonMessage.textContent = '点击“启动守护”或重启设备后查看事件流';
+    } else if (daemon.paused) {
+      els.statusDot.dataset.state = 'pending';
+      if (els.heroCard) els.heroCard.dataset.tone = 'warn';
+      els.daemonStatus.textContent = '监听已暂停';
+      els.daemonMessage.textContent = '划卡不会触发自动强停，点击右侧按钮即可恢复';
+    } else {
+      els.statusDot.dataset.state = 'ok';
+      if (els.heroCard) els.heroCard.dataset.tone = 'ok';
+      els.daemonStatus.textContent = '监听运行中';
+      els.daemonMessage.textContent = `零轮询事件监听 · 划卡后延迟 ${config.delayMs}ms 确认并强停`;
+    }
+
+    els.btnPause.textContent = daemon.paused ? '恢复监听' : '暂停监听';
+
+    if (daemon.running && daemon.pid > 0) {
+      els.daemonPid.textContent = `PID ${daemon.pid}`;
+      els.daemonPid.hidden = false;
+    } else {
+      els.daemonPid.hidden = true;
+    }
+    if (daemon.framework) {
+      els.daemonFw.textContent = daemon.framework;
+      els.daemonFw.hidden = false;
+    }
+
+    els.stopCount.textContent = String(daemon.stopCount ?? 0);
+    els.skippedCount.textContent = String(daemon.skippedCount ?? 0);
+    els.listCountLabel.textContent = isWhitelist ? '白名单数' : '黑名单数';
+    els.listCount.textContent = String(activeList.length);
+    els.tabAppsBadge.textContent = String(activeList.length);
+    els.tabAppsBadge.hidden = activeList.length === 0;
+
+    const fgLabel = daemon.activeFg ? ` · 前台: ${daemon.activeFg}` : '';
+    els.activeModeFoot.textContent = `模式: ${isWhitelist ? '白名单放行' : '黑名单强停'}${fgLabel}`;
+    els.updatedAt.textContent = state.lastSyncSec > 0 ? `同步于 ${formatClock(state.lastSyncSec)}` : '已同步';
+
+    els.appsListTitle.textContent = isWhitelist ? '应用白名单管理' : '应用黑名单管理';
+    els.appsModeHint.textContent = isWhitelist
+      ? config.allowSystemApps
+        ? '白名单模式：第三方应用勾选加入白名单保护；非核心系统应用可勾选加入黑名单允许划卡强停。'
+        : '白名单模式：勾选保护的应用划卡时跳过，其余第三方应用将在划卡后自动强停。'
+      : '黑名单模式：仅勾选列入黑名单的应用会在划卡后被强停，未勾选应用全部保留。';
+
+    if (els.manualPkgList && state.lastSyncedMode !== config.mode) {
+      els.manualPkgList.value = config.mode;
+      state.lastSyncedMode = config.mode;
+    }
+  }
+
+  function renderPolicy(data) {
+    const { daemon, config } = data;
+    for (const b of els.modeSegBtns) {
+      const active = b.dataset.modeOption === config.mode;
+      b.classList.toggle('is-active', active);
+      b.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+    if (doc.activeElement !== els.delayInput) {
+      els.delayInput.value = String(config.delayMs);
+    }
+    for (const c of els.delayPresetBtns) {
+      const active = Number(c.dataset.delay) === config.delayMs;
+      c.classList.toggle('is-active', active);
+      c.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+    els.switchSkipAudio.setAttribute('aria-checked', config.skipActiveAudio ? 'true' : 'false');
+    els.switchAllowSystem.setAttribute('aria-checked', config.allowSystemApps ? 'true' : 'false');
+    els.switchPurgeUninstall.setAttribute('aria-checked', config.purgeOnUninstall ? 'true' : 'false');
+    for (const c of els.logLevelChips) {
+      const active = c.dataset.logLevel === config.logLevel;
+      c.classList.toggle('is-active', active);
+      c.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+
+    const protSig = JSON.stringify([daemon.protectedLauncher || '', daemon.protectedImes || []]);
+    if (protSig === state.lastProtectedSig) return;
+    state.lastProtectedSig = protSig;
+
+    const protItems = [];
+    if (daemon.protectedLauncher) {
+      protItems.push({ title: '默认桌面 (Launcher)', pkg: daemon.protectedLauncher });
+    }
+    for (const ime of daemon.protectedImes || []) {
+      protItems.push({ title: '启用输入法 (IME)', pkg: ime });
+    }
+    if (protItems.length === 0) {
+      els.protectedSummary.replaceChildren(createEl(doc, 'p', 'empty-state', '尚未采集到桌面与输入法信息（守护启动后自动更新）。'));
+    } else {
+      const frag = doc.createDocumentFragment();
+      for (const item of protItems) {
+        const row = createEl(doc, 'div', 'protected-row');
+        row.appendChild(createEl(doc, 'div', 'setting-title', item.title));
+        row.appendChild(createEl(doc, 'div', 'pkg-id', item.pkg));
+        frag.appendChild(row);
+      }
+      els.protectedSummary.replaceChildren(frag);
+    }
+  }
+
+  function renderAppsPagination(shownCount, totalCount) {
+    if (!els.appsPagination) return;
+    if (totalCount === 0) {
+      els.appsPagination.hidden = true;
+      els.appsPagination.replaceChildren();
+      return;
+    }
+    els.appsPagination.hidden = false;
+    if (totalCount > shownCount) {
+      const info = createEl(
+        doc,
+        'span',
+        'apps-count-note',
+        `已显示 ${shownCount} / ${totalCount} 个应用（输入关键词检索或点击加载更多）`,
+      );
+      const moreBtn = createEl(doc, 'button', 'btn btn-tonal btn-sm', `加载更多 (+${Math.min(PAGE_SIZE, totalCount - shownCount)})`);
+      moreBtn.type = 'button';
+      moreBtn.id = 'apps-load-more';
+      moreBtn.disabled = isUiLocked();
+      els.appsPagination.replaceChildren(info, moreBtn);
+    } else {
+      const info = createEl(doc, 'span', 'apps-count-note', `共显示 ${totalCount} 个应用`);
+      els.appsPagination.replaceChildren(info);
+    }
+  }
+
+  function renderApps(force = false) {
+    const mode = state.status?.config?.mode || 'whitelist';
+    const allowSys = Boolean(state.status?.config?.allowSystemApps);
+    const reconciled = reconcileAppsWithStatus(state.appsData, state.status);
+
+    if (!state.appsData?.apps && reconciled.length === 0) {
+      state.lastAppsSig = '';
+      els.appsList.setAttribute('aria-busy', 'false');
+      els.appsList.replaceChildren(createEl(doc, 'div', 'card empty-state', '正在读取已安装应用列表，或手动输入包名添加…'));
+      renderAppsPagination(0, 0);
+      return;
+    }
+
+    els.appsList.setAttribute('aria-busy', 'false');
+    const visible = filterApps(reconciled, els.appSearch.value, state.appFilter, mode, state.appLabels);
+    const limit = visible.slice(0, state.appsPageLimit);
+
+    const appsSig = JSON.stringify([
+      mode,
+      allowSys,
+      state.appFilter,
+      els.appSearch.value,
+      state.appsPageLimit,
+      visible.length,
+      limit.map(a => [
+        a.pkg,
+        a.thirdParty,
+        a.whitelisted,
+        a.blacklisted,
+        a.coreProtected,
+        a.defaultLauncher,
+        a.activeIme,
+        state.appLabels.get(a.pkg) || '',
+      ]),
+    ]);
+    if (!force && appsSig === state.lastAppsSig) return;
+    state.lastAppsSig = appsSig;
+
+    if (visible.length === 0) {
+      els.appsList.replaceChildren(createEl(doc, 'div', 'card empty-state', '当前筛选条件下没有匹配的应用。'));
+      renderAppsPagination(0, 0);
+      return;
+    }
+
+    const lockedUi = isUiLocked();
+    const frag = doc.createDocumentFragment();
+    for (const app of limit) {
+      const rowState = resolveAppRowState(app, mode, allowSys, lockedUi);
+      const { locked, listKey, checked, actionMode, switchDisabled, ariaLabel } = rowState;
+      const row = createEl(doc, 'article', `pkg-row${checked ? ' is-enabled' : ''}`);
+      const main = createEl(doc, 'div', 'pkg-main');
+
+      const label = state.appLabels.get(app.pkg) || app.pkg;
+      const titleLine = createEl(doc, 'div', 'pkg-title-line');
+      titleLine.appendChild(createEl(doc, 'span', 'pkg-title', label));
+      if (label !== app.pkg) {
+        titleLine.appendChild(createEl(doc, 'span', 'pkg-id', app.pkg));
+      }
+      main.appendChild(titleLine);
+
+      const badges = createEl(doc, 'div', 'pkg-badges');
+      badges.appendChild(createPill(doc, app.thirdParty ? '第三方' : '系统应用', 'neutral'));
+      if (app.coreProtected) badges.appendChild(createPill(doc, '核心保护', 'ok'));
+      if (app.defaultLauncher) badges.appendChild(createPill(doc, '默认桌面', 'ok'));
+      if (app.activeIme) badges.appendChild(createPill(doc, '输入法', 'ok'));
+      if (locked) {
+        if (checked) {
+          badges.appendChild(createPill(doc, '已列入名单(可点击移出)', 'warn'));
+        }
+      } else if (mode === 'whitelist') {
+        if (app.whitelisted && !app.thirdParty && app.blacklisted) {
+          badges.appendChild(createPill(doc, '白名单优先放行', 'ok'));
+        } else if (app.whitelisted) {
+          badges.appendChild(createPill(doc, '白名单放行', 'ok'));
+        } else if (app.thirdParty) {
+          badges.appendChild(createPill(doc, '划卡强停', 'warn'));
+        } else if (app.blacklisted && allowSys) {
+          badges.appendChild(createPill(doc, '黑名单强停', 'warn'));
+        } else if (app.blacklisted) {
+          badges.appendChild(createPill(doc, '黑名单(需开启系统强停)', 'neutral'));
+        } else {
+          badges.appendChild(createPill(doc, allowSys ? '系统默认保护' : '系统保护(需开启系统强停)', 'neutral'));
+        }
+      } else if (app.blacklisted && (app.thirdParty || allowSys)) {
+        badges.appendChild(createPill(doc, '黑名单强停', 'warn'));
+      } else if (app.blacklisted) {
+        badges.appendChild(createPill(doc, '需开启系统强停', 'neutral'));
+      } else {
+        badges.appendChild(createPill(doc, '不强停', 'neutral'));
+      }
+      main.appendChild(badges);
+
+      const sw = createEl(doc, 'button', 'switch');
+      sw.type = 'button';
+      sw.setAttribute('role', 'switch');
+      sw.setAttribute('aria-checked', checked ? 'true' : 'false');
+      sw.setAttribute('aria-label', ariaLabel);
+      sw.dataset.pkg = app.pkg;
+      sw.dataset.listKey = listKey;
+      sw.dataset.actionMode = actionMode;
+      sw.dataset.lockedDisabled = (locked ? !checked : (!app.thirdParty && mode === 'whitelist' && !allowSys && !checked)) ? '1' : '0';
+      sw.disabled = switchDisabled;
+
+      const track = createEl(doc, 'span', 'switch-track');
+      track.appendChild(createEl(doc, 'span', 'switch-thumb'));
+      sw.appendChild(track);
+
+      row.appendChild(main);
+      row.appendChild(sw);
+      frag.appendChild(row);
+    }
+
+    els.appsList.replaceChildren(frag);
+    renderAppsPagination(limit.length, visible.length);
+  }
+
+  function renderHistoryAndLogs(data) {
+    const history = data.history || [];
+    els.historyCount.textContent = `最近 ${history.length} 条划卡事件`;
+    const histSig = JSON.stringify([history, history.map(r => state.appLabels.get(r.pkg) || '')]);
+    if (histSig !== state.lastHistorySig) {
+      state.lastHistorySig = histSig;
+      const prevHistScroll = els.historyList.scrollTop || 0;
+      if (history.length === 0) {
+        els.historyList.replaceChildren(createEl(doc, 'p', 'empty-state', '暂无划卡触发记录。'));
+      } else {
+        const frag = doc.createDocumentFragment();
+        for (let i = history.length - 1; i >= 0; i -= 1) {
+          const rec = history[i];
+          const row = createEl(doc, 'div', 'history-row');
+          const top = createEl(doc, 'div', 'history-top');
+          const label = state.appLabels.get(rec.pkg) || rec.pkg;
+          top.appendChild(createEl(doc, 'span', 'history-pkg', label === rec.pkg ? rec.pkg : `${label} (${rec.pkg})`));
+          const meta = formatOutcome(rec.outcome, rec.detail);
+          top.appendChild(createPill(doc, meta.label, meta.tone));
+          row.appendChild(top);
+          row.appendChild(createEl(doc, 'div', 'history-meta mono', `${rec.time || '—'} · 原因: ${rec.reason || 'removeTask'}`));
+          frag.appendChild(row);
+        }
+        els.historyList.replaceChildren(frag);
+      }
+      if (prevHistScroll > 0) els.historyList.scrollTop = prevHistScroll;
+    }
+
+    const rawLogs = data.logs || [];
+    const alertCount = rawLogs.filter(l => LOG_ALERT_RE.test(l)).length;
+    els.tabLogsBadge.textContent = String(alertCount);
+    els.tabLogsBadge.hidden = alertCount === 0;
+    els.tabLogsBadge.classList.toggle('has-alert', alertCount > 0);
+
+    const visible = filterLogs(rawLogs, els.logSearch.value, els.logErrorsOnly.checked);
+    const filtering = Boolean(els.logSearch.value.trim()) || els.logErrorsOnly.checked;
+    els.logCount.textContent = filtering
+      ? `匹配 ${visible.length} / 最近 ${rawLogs.length} 条日志`
+      : `最近 ${rawLogs.length} 条日志（展示最近 150 条 · 512KB 自动截断）`;
+
+    const logsSig = JSON.stringify([rawLogs, els.logSearch.value, els.logErrorsOnly.checked]);
+    if (logsSig === state.lastLogsSig) return;
+    state.lastLogsSig = logsSig;
+
+    const prevLogScroll = els.logs.scrollTop || 0;
+    if (rawLogs.length === 0) {
+      els.logs.replaceChildren(createEl(doc, 'p', 'empty-state', '暂无守护进程日志。'));
+    } else if (visible.length === 0) {
+      els.logs.replaceChildren(createEl(doc, 'p', 'empty-state', '当前过滤条件下没有匹配的日志。'));
+    } else {
+      const frag = doc.createDocumentFragment();
+      for (const line of visible) {
+        const lvl = classifyLogLine(line);
+        const cls = lvl === 'error' ? 'log-entry is-error' : lvl === 'warn' ? 'log-entry is-warn' : 'log-entry';
+        frag.appendChild(createEl(doc, 'div', cls, line));
+      }
+      els.logs.replaceChildren(frag);
+    }
+    if (prevLogScroll > 0) els.logs.scrollTop = prevLogScroll;
+  }
+
+  function renderAll(data) {
+    renderConsole(data);
+    renderPolicy(data);
+    renderApps();
+    renderHistoryAndLogs(data);
+  }
+
+  function startLabelEnrichment(appsList) {
+    if (labelAbortController) labelAbortController.abort();
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : { aborted: false, abort() { this.aborted = true; } };
+    labelAbortController = ctrl;
+    const signal = ctrl.signal || ctrl;
+
+    // Prioritize third-party packages first so visible rows resolve labels immediately.
+    const sorted = [...appsList].sort((a, b) => (a.thirdParty === b.thirdParty ? 0 : a.thirdParty ? -1 : 1));
+    const pkgNames = sorted.map(a => a.pkg);
+
+    void enrichAppLabels(pkgNames, {
+      existingLabels: state.appLabels,
+      signal,
+      onBatch(batchMap) {
+        if (destroyed || signal.aborted) return;
+        for (const [k, v] of batchMap.entries()) state.appLabels.set(k, v);
+        renderApps();
+        if (state.status) renderHistoryAndLogs(state.status);
+      },
+    });
+  }
+
+  async function loadAppsList({ silent = false } = {}) {
+    if (destroyed || state.appsLoading) return false;
+    state.appsLoading = true;
+    updateControlsAvailability();
+    try {
+      const appsRes = await apiCall('apps');
+      if (destroyed) return false;
+      state.appsData = appsRes;
+      state.lastAppsSig = '';
+      renderApps(true);
+      if (state.status) renderHistoryAndLogs(state.status);
+      startLabelEnrichment(appsRes.apps);
+      return true;
+    } catch (err) {
+      if (destroyed) return false;
+      if (!silent || !state.appsData) {
+        const msg = err?.message || '读取应用列表失败';
+        setError(msg);
+        if (!silent) showToast(msg, 'error');
+      }
+      return false;
+    } finally {
+      state.appsLoading = false;
+      updateControlsAvailability();
+    }
+  }
+
+  async function syncStatus({ silent = false, withApps = false, throwOnError = false } = {}) {
+    if (destroyed || state.syncInFlight) return false;
+    if (silent && (state.busy || state.appsLoading)) return false;
+    state.syncInFlight = true;
+    if (!silent) state.syncing = true;
+    updateControlsAvailability();
+    let syncOk = false;
+    try {
+      const data = await apiCall('status');
+      if (destroyed) return false;
+      state.status = data;
+      state.lastSyncSec = nowFn();
+      setError('');
+      renderAll(data);
+      syncOk = true;
+    } catch (err) {
+      if (destroyed) return false;
+      const msg = err?.message || '读取模块状态失败';
+      if (silent && state.status && msg.includes('仍在执行')) return false;
+      els.connectionPill.dataset.state = 'error';
+      els.connectionPill.textContent = '连接异常';
+      if (!state.status) {
+        els.statusDot.dataset.state = 'bad';
+        if (els.heroCard) els.heroCard.dataset.tone = 'bad';
+        els.daemonStatus.textContent = '无法连接模块';
+        els.daemonMessage.textContent = msg;
+      }
+      setError(msg);
+      if (throwOnError) throw err;
+    } finally {
+      state.syncInFlight = false;
+      if (!silent) state.syncing = false;
+      updateControlsAvailability();
+    }
+    if (syncOk && withApps && !destroyed && !state.syncInFlight) {
+      const appsOk = await loadAppsList({ silent });
+      if (!appsOk && throwOnError && !state.appsData) {
+        throw new Error('刷新应用列表失败');
+      }
+    }
+    return syncOk;
+  }
+
+  async function runAction(actionFn, successToast, refreshApps = false) {
+    if (isUiLocked()) return null;
+    state.busy = true;
+    updateControlsAvailability();
+    try {
+      const res = await actionFn();
+      setError('');
+      await syncStatus({ withApps: refreshApps, throwOnError: true });
+      const msg = typeof successToast === 'function' ? successToast(res) : successToast;
+      if (msg) showToast(msg, 'ok');
+      return res;
+    } catch (err) {
+      const msg = err?.message || '操作失败';
+      setError(msg);
+      showToast(msg, 'error');
+      return null;
+    } finally {
+      state.busy = false;
+      updateControlsAvailability();
+    }
+  }
+
+  function resetClearArm() {
+    state.clearArmed = false;
+    clearTimeout(clearArmTimer);
+    els.clearLogsBtn.textContent = '清空';
+    if (els.clearHint) els.clearHint.hidden = true;
+  }
+
+  function resetConfigArm() {
+    state.resetArmed = false;
+    clearTimeout(resetArmTimer);
+    els.btnResetConfig.textContent = '恢复默认策略';
+    els.resetHint.hidden = true;
+  }
+
+  // Event wiring
+  if (els.themeBtn) {
+    els.themeBtn.addEventListener('click', () => {
+      const order = ['auto', 'light', 'dark'];
+      const next = order[(order.indexOf(state.themePref) + 1) % order.length];
+      saveThemePref(next);
+      applyTheme(true);
+    });
+  }
+  for (const seg of els.themeSegBtns) {
+    seg.addEventListener('click', () => {
+      const opt = seg.dataset?.themeOption;
+      if (VALID_THEME_PREFS.has(opt)) {
+        saveThemePref(opt);
+        applyTheme(true);
+      }
+    });
+  }
+
+  els.refreshBtn.addEventListener('click', () => syncStatus({ withApps: true }));
+  els.reloadAppsBtn.addEventListener('click', () => loadAppsList({ silent: false }));
+  els.btnStart.addEventListener('click', () => runAction(() => apiCall('start-daemon'), '守护进程已启动'));
+  els.btnPause.addEventListener('click', () =>
+    runAction(() => apiCall('toggle-pause'), res => res?.message || '已切换监听状态'),
+  );
+  els.btnRestartDaemon.addEventListener('click', () => runAction(() => apiCall('restart-daemon'), '守护进程已重启'));
+
+  els.appSearch.addEventListener('input', () => {
+    state.appsPageLimit = PAGE_SIZE;
+    clearTimeout(appSearchTimer);
+    if (!els.appSearch.value) {
+      renderApps();
+      return;
+    }
+    appSearchTimer = setTimeout(() => renderApps(), 120);
+  });
+
+  for (const chip of els.appFilterChips) {
+    chip.addEventListener('click', () => {
+      state.appFilter = chip.dataset.appFilter || 'all';
+      state.appsPageLimit = PAGE_SIZE;
+      for (const c of els.appFilterChips) {
+        const active = c === chip;
+        c.classList.toggle('is-active', active);
+        c.setAttribute('aria-pressed', active ? 'true' : 'false');
+      }
+      renderApps();
+    });
+  }
+
+  if (els.appsPagination) {
+    els.appsPagination.addEventListener('click', ev => {
+      const btn = ev.target?.closest?.('#apps-load-more') || (ev.target?.id === 'apps-load-more' ? ev.target : null);
+      if (!btn || btn.disabled) return;
+      state.appsPageLimit += PAGE_SIZE;
+      renderApps();
+    });
+  }
+
+  els.manualPkgForm.addEventListener('submit', async ev => {
+    ev.preventDefault();
+    if (!state.status || isUiLocked()) return;
+    const pkg = els.manualPkgInput.value.trim();
+    if (!isValidPackageName(pkg)) {
+      showToast('请输入合法的 Android 包名（如 com.tencent.mm）', 'error');
+      return;
+    }
+    const daemon = state.status?.daemon;
+    const isDynamicProtected =
+      (daemon?.protectedLauncher && daemon.protectedLauncher === pkg) ||
+      (Array.isArray(daemon?.protectedImes) && daemon.protectedImes.includes(pkg));
+    if (isCoreProtectedPackage(pkg) || isDynamicProtected) {
+      showToast('该应用属于核心系统/桌面/输入法/Root 保护组件，禁止加入名单', 'error');
+      return;
+    }
+    const selectedList = els.manualPkgList?.value;
+    const targetList = ['whitelist', 'blacklist'].includes(selectedList)
+      ? selectedList
+      : (state.status?.config?.mode || 'whitelist');
+    const res = await runAction(() => apiCall('list-add', targetList, pkg), `已添加 ${pkg}`, true);
+    if (res) els.manualPkgInput.value = '';
+  });
+
+  els.appsList.addEventListener('click', ev => {
+    const sw = ev.target.closest('.switch');
+    if (!sw || sw.disabled || isUiLocked()) return;
+    const pkg = sw.dataset.pkg;
+    const listKey = sw.dataset.listKey || 'whitelist';
+    const cmd = sw.dataset.actionMode === 'remove' ? 'list-remove' : 'list-toggle';
+    if (!pkg) return;
+    runAction(() => apiCall(cmd, listKey, pkg), `已更新 ${pkg}`, true);
+  });
+
+  for (const b of els.modeSegBtns) {
+    b.addEventListener('click', () => {
+      const mode = b.dataset.modeOption;
+      if (!mode || state.status?.config?.mode === mode || isUiLocked()) return;
+      state.appsPageLimit = PAGE_SIZE;
+      runAction(() => apiCall('set-config', 'MODE', mode), `已切换为${mode === 'whitelist' ? '白名单' : '黑名单'}模式`, true);
+    });
+  }
+
+  els.delayForm.addEventListener('submit', async ev => {
+    ev.preventDefault();
+    if (!state.status || isUiLocked()) return;
+    const ms = Number(els.delayInput.value);
+    if (!Number.isInteger(ms) || ms < 100 || ms > 30000) {
+      showToast('请输入 100–30000 之间的整数毫秒值', 'error');
+      return;
+    }
+    await runAction(() => apiCall('set-config', 'DELAY_MS', String(ms)), `防抖延迟已设为 ${ms}ms`);
+  });
+
+  for (const c of els.delayPresetBtns) {
+    c.addEventListener('click', () => {
+      if (!state.status || isUiLocked()) return;
+      const ms = Number(c.dataset.delay);
+      els.delayInput.value = String(ms);
+      runAction(() => apiCall('set-config', 'DELAY_MS', String(ms)), `防抖延迟已设为 ${ms}ms`);
+    });
+  }
+
+  const bindConfigSwitch = (btn, key, label) => {
+    btn.addEventListener('click', () => {
+      if (!state.status || isUiLocked()) return;
+      const current = btn.getAttribute('aria-checked') === 'true';
+      const next = current ? 'false' : 'true';
+      runAction(() => apiCall('set-config', key, next), `${label}已${next === 'true' ? '开启' : '关闭'}`, key === 'ALLOW_SYSTEM_APPS');
+    });
+  };
+  bindConfigSwitch(els.switchSkipAudio, 'SKIP_ACTIVE_AUDIO', '音频保护');
+  bindConfigSwitch(els.switchAllowSystem, 'ALLOW_SYSTEM_APPS', '系统应用强停');
+  bindConfigSwitch(els.switchPurgeUninstall, 'PURGE_ON_UNINSTALL', '卸载清理');
+
+  for (const c of els.logLevelChips) {
+    c.addEventListener('click', () => {
+      if (!state.status || isUiLocked()) return;
+      const lvl = c.dataset.logLevel;
+      if (lvl) runAction(() => apiCall('set-config', 'LOG_LEVEL', lvl), `日志级别已设为 ${lvl}`);
+    });
+  }
+
+  els.logSearch.addEventListener('input', () => {
+    clearTimeout(logSearchTimer);
+    if (!els.logSearch.value) {
+      if (state.status) renderHistoryAndLogs(state.status);
+      return;
+    }
+    logSearchTimer = setTimeout(() => {
+      if (state.status) renderHistoryAndLogs(state.status);
+    }, 120);
+  });
+  els.logErrorsOnly.addEventListener('change', () => state.status && renderHistoryAndLogs(state.status));
+
+  els.copyLogsBtn.addEventListener('click', async () => {
+    const lines = filterLogs(state.status?.logs || [], els.logSearch.value, els.logErrorsOnly.checked);
+    if (lines.length === 0) {
+      showToast('暂无可复制的日志', 'error');
+      return;
+    }
+    try {
+      await copyText(doc, lines.join('\n'));
+      showToast(`已复制 ${lines.length} 条日志`, 'ok');
+    } catch (err) {
+      showToast(err?.message || '复制失败', 'error');
+    }
+  });
+
+  els.clearLogsBtn.addEventListener('click', async () => {
+    if (!state.status || isUiLocked()) return;
+    if (!state.clearArmed) {
+      state.clearArmed = true;
+      els.clearLogsBtn.textContent = '确认清空';
+      if (els.clearHint) els.clearHint.hidden = false;
+      clearArmTimer = setTimeout(resetClearArm, 4000);
+      return;
+    }
+    await runAction(() => apiCall('clear-logs'), '已清空日志与记录');
+    resetClearArm();
+  });
+
+  els.btnResetConfig.addEventListener('click', async () => {
+    if (!state.status || isUiLocked()) return;
+    if (!state.resetArmed) {
+      state.resetArmed = true;
+      els.btnResetConfig.textContent = '确认重置';
+      els.resetHint.hidden = false;
+      resetArmTimer = setTimeout(resetConfigArm, 5000);
+      return;
+    }
+    await runAction(() => apiCall('reset-config'), '已恢复默认策略', true);
+    resetConfigArm();
+  });
+
+  for (let idx = 0; idx < els.tabBtns.length; idx += 1) {
+    const btn = els.tabBtns[idx];
+    btn.addEventListener('click', () => switchTab(btn.getAttribute('aria-controls')));
+    btn.addEventListener('keydown', ev => {
+      let nextIdx = -1;
+      if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % els.tabBtns.length;
+      else if (ev.key === 'ArrowLeft') nextIdx = (idx - 1 + els.tabBtns.length) % els.tabBtns.length;
+      else if (ev.key === 'Home') nextIdx = 0;
+      else if (ev.key === 'End') nextIdx = els.tabBtns.length - 1;
+      if (nextIdx < 0) return;
+      ev.preventDefault();
+      const nextBtn = els.tabBtns[nextIdx];
+      nextBtn.focus();
+      switchTab(nextBtn.getAttribute('aria-controls'));
+    });
+  }
+
+  function stopPolling() {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function startPolling() {
+    if (destroyed || autoPollMs <= 0 || pollTimer !== null) return;
+    if (doc.visibilityState === 'hidden') return;
+    pollTimer = setInterval(() => {
+      if (doc.visibilityState !== 'hidden') syncStatus({ silent: true });
+    }, autoPollMs);
+  }
+
+  const onVisibilityChange = () => {
+    if (destroyed) return;
+    if (doc.visibilityState === 'hidden') {
+      stopPolling();
+    } else {
+      startPolling();
+      syncStatus({ silent: true });
+    }
+  };
+  if (typeof doc.addEventListener === 'function') {
+    doc.addEventListener('visibilitychange', onVisibilityChange);
+  }
+
+  let mediaQuery = null;
+  let onMediaChange = null;
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    try {
+      mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+      onMediaChange = () => {
+        if (destroyed) return;
+        state.mediaLiveChanged = true;
+        applyTheme(false);
+      };
+      if (typeof mediaQuery.addEventListener === 'function') {
+        mediaQuery.addEventListener('change', onMediaChange);
+      } else if (typeof mediaQuery.addListener === 'function') {
+        mediaQuery.addListener(onMediaChange);
+      }
+    } catch {
+      mediaQuery = null;
+    }
+  }
+
+  loadThemePref();
+  applyTheme(false);
+  updateControlsAvailability();
+  startPolling();
+  syncStatus({ withApps: true });
+
+  return {
+    syncStatus,
+    switchTab,
+    destroy() {
+      destroyed = true;
+      stopPolling();
+      clearTimeout(clearArmTimer);
+      clearTimeout(resetArmTimer);
+      clearTimeout(toastTimer);
+      clearTimeout(appSearchTimer);
+      clearTimeout(logSearchTimer);
+      if (labelAbortController) labelAbortController.abort();
+      if (typeof doc.removeEventListener === 'function') {
+        doc.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+      if (mediaQuery && onMediaChange) {
+        try {
+          if (typeof mediaQuery.removeEventListener === 'function') {
+            mediaQuery.removeEventListener('change', onMediaChange);
+          } else if (typeof mediaQuery.removeListener === 'function') {
+            mediaQuery.removeListener(onMediaChange);
+          }
+        } catch {
+          // Ignore cleanup errors.
+        }
+      }
+    },
+  };
+}
+
+if (typeof document !== 'undefined' && document.getElementById('panel-apps')) {
+  const bootstrap = () => mountApp(document);
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', bootstrap, { once: true });
+  } else {
+    bootstrap();
+  }
+}

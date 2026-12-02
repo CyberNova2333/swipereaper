@@ -1,0 +1,9 @@
+kernelsu JavaScript library, version 3.3.0
+Author: weishu / KernelSU contributors
+Source: https://github.com/tiann/KernelSU
+Official npm distribution: https://registry.npmjs.org/kernelsu/-/kernelsu-3.3.0.tgz
+License: Apache-2.0 (see LICENSE-kernelsu.txt)
+
+kernelsu.mjs is the unmodified index.js distributed in that package, renamed
+to .mjs. The module imports only its exec API. All resources are bundled locally;
+the installed WebUI does not contact npm or any external server.
