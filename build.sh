@@ -1,0 +1,131 @@
+#!/usr/bin/env sh
+# Build static arm64-v8a swipereaperd and package flashable SwipeReaper module ZIP.
+set -eu
+
+case "$0" in
+    */*) _sr_self_dir=${0%/*} ;;
+    *) _sr_self_dir=. ;;
+esac
+ROOT_DIR=$(CDPATH='' cd -- "$_sr_self_dir" && pwd)
+cd "$ROOT_DIR"
+
+find_ndk() {
+    for _cand in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}" "${NDK_HOME:-}"; do
+        if [ -n "$_cand" ] && [ -d "$_cand/toolchains/llvm/prebuilt" ]; then
+            printf '%s\n' "$_cand"
+            return 0
+        fi
+    done
+
+    for _sdk_root in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$HOME/Android/Sdk" "/usr/local/lib/android/sdk" "/opt/android-sdk"; do
+        if [ -z "$_sdk_root" ] || [ ! -d "$_sdk_root/ndk" ]; then
+            continue
+        fi
+        _latest=$(find "$_sdk_root/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null \
+            | awk -F/ '{
+                v = $NF
+                gsub(/[^0-9]+/, ".", v)
+                sub(/^\.+/, "", v)
+                split(v, p, ".")
+                printf "%06d.%06d.%06d.%06d\t%s\n", p[1]+0, p[2]+0, p[3]+0, p[4]+0, $0
+            }' | sort | tail -n 1 | cut -f2- || true)
+        if [ -n "$_latest" ] && [ -d "$_latest/toolchains/llvm/prebuilt" ]; then
+            printf '%s\n' "$_latest"
+            return 0
+        fi
+    done
+    return 1
+}
+
+NDK_DIR=$(find_ndk || true)
+if [ -z "$NDK_DIR" ]; then
+    echo "Error: Android NDK not found. Set ANDROID_NDK_HOME or install NDK under ~/Android/Sdk/ndk." >&2
+    exit 1
+fi
+
+HOST_PREBUILT=$(find "$NDK_DIR/toolchains/llvm/prebuilt" -mindepth 1 -maxdepth 1 -type d | head -n 1 || true)
+NDK_BIN="$HOST_PREBUILT/bin"
+LINKER="$NDK_BIN/aarch64-linux-android26-clang"
+AR_TOOL="$NDK_BIN/llvm-ar"
+
+if [ ! -x "$LINKER" ]; then
+    echo "Error: Expected NDK linker not found: $LINKER" >&2
+    exit 1
+fi
+
+if ! rustup target list --installed 2>/dev/null | grep -qx 'aarch64-linux-android'; then
+    echo "Installing Rust target aarch64-linux-android..."
+    rustup target add aarch64-linux-android
+fi
+
+echo "==> Building static arm64-v8a swipereaperd using NDK: $NDK_DIR"
+CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LINKER" \
+CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$AR_TOOL" \
+RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wno-unused-command-line-argument" \
+cargo build \
+    --manifest-path "$ROOT_DIR/daemon/Cargo.toml" \
+    --release \
+    --target aarch64-linux-android
+
+BIN_PATH="$ROOT_DIR/daemon/target/aarch64-linux-android/release/swipereaperd"
+[ -f "$BIN_PATH" ] || { echo "Error: Compiled binary missing at $BIN_PATH" >&2; exit 1; }
+
+BIN_INFO=$(file "$BIN_PATH" 2>/dev/null || true)
+echo "==> Binary check: $BIN_INFO"
+case "$BIN_INFO" in
+    *"ARM aarch64"*statically*) : ;;
+    *)
+        echo "Warning: Binary may not be statically linked ARM64 ELF: $BIN_INFO" >&2
+        ;;
+esac
+
+if [ "${BUILD_DAEMON_ONLY:-0}" = "1" ]; then
+    exit 0
+fi
+
+VERSION=${RELEASE_VERSION:-$(awk -F= '$1 == "version" { sub(/\r$/, "", $2); print $2; exit }' "$ROOT_DIR/module/module.prop")}
+[ -n "$VERSION" ] || { echo "Error: Failed to read version from module/module.prop" >&2; exit 1; }
+case "$VERSION" in
+    v*) ZIP_NAME="SwipeReaper-$VERSION.zip" ;;
+    *)  ZIP_NAME="SwipeReaper-v$VERSION.zip" ;;
+esac
+
+OUT_DIR="$ROOT_DIR/dist"
+OUT_ZIP="$OUT_DIR/$ZIP_NAME"
+STAGE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/swipereaper-stage.XXXXXX")
+trap 'rm -rf "$STAGE_DIR"' EXIT INT TERM
+
+mkdir -p "$OUT_DIR"
+cp -a "$ROOT_DIR/module/." "$STAGE_DIR/"
+mkdir -p "$STAGE_DIR/bin"
+cp "$BIN_PATH" "$STAGE_DIR/bin/swipereaperd"
+for _lic_file in LICENSE LICENSE-ADDITIONAL_TERMS-zh-CN.md LICENSE-ADDITIONAL_TERMS-en.md; do
+    if [ -f "$ROOT_DIR/$_lic_file" ]; then
+        cp "$ROOT_DIR/$_lic_file" "$STAGE_DIR/$_lic_file"
+    fi
+done
+
+# Normalize deterministic permissions before zipping
+find "$STAGE_DIR" -type d -exec chmod 0755 {} +
+find "$STAGE_DIR" -type f -exec chmod 0644 {} +
+chmod 0755 "$STAGE_DIR/bin/swipereaperd"
+for shfile in \
+    "$STAGE_DIR/customize.sh" \
+    "$STAGE_DIR/service.sh" \
+    "$STAGE_DIR/action.sh" \
+    "$STAGE_DIR/uninstall.sh" \
+    "$STAGE_DIR/control.sh" \
+    "$STAGE_DIR"/lib/*.sh \
+    "$STAGE_DIR/META-INF/com/google/android/update-binary"
+do
+    [ -f "$shfile" ] && chmod 0755 "$shfile"
+done
+
+rm -f "$OUT_ZIP"
+(
+    cd "$STAGE_DIR"
+    zip -r -9 -q "$OUT_ZIP" .
+)
+
+echo "==> Built flashable module package: $OUT_ZIP"
+ls -lh "$OUT_ZIP"

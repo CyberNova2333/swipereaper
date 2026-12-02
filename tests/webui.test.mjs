@@ -1,0 +1,877 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildCommand,
+  createApiClient,
+  enrichAppLabels,
+  isCoreProtectedPackage,
+  isValidPackageName,
+  validateApps,
+  validateStatus,
+} from '../module/webroot/api.mjs';
+import {
+  classifyLogLine,
+  filterApps,
+  filterLogs,
+  formatClock,
+  formatOutcome,
+  mountApp,
+  parseColorLuminance,
+  reconcileAppsWithStatus,
+  resolveEffectiveTheme,
+} from '../module/webroot/app.mjs';
+
+function makeValidStatus(overrides = {}) {
+  return {
+    ok: true,
+    daemon: {
+      running: true,
+      pid: 2468,
+      paused: false,
+      disabled: false,
+      framework: 'KernelSU',
+      startedAt: 1700000000,
+      stopCount: 5,
+      skippedCount: 2,
+      taskCount: 9,
+      lastEventAt: 1700000050,
+      activeFg: 'com.android.launcher3',
+      lastStoppedPkg: 'com.example.game',
+      lastError: '',
+      protectedLauncher: 'com.android.launcher3',
+      protectedImes: ['com.google.android.inputmethod.latin'],
+      ...overrides.daemon,
+    },
+    config: {
+      mode: 'whitelist',
+      delayMs: 800,
+      skipActiveAudio: true,
+      allowSystemApps: false,
+      logLevel: 'info',
+      purgeOnUninstall: false,
+      ...overrides.config,
+    },
+    whitelist: ['com.tencent.mm'],
+    blacklist: ['com.example.bloat'],
+    history: [
+      {
+        ts: 1700000050,
+        time: '2026-12-02 18:40:00',
+        pkg: 'com.example.game',
+        reason: 'removeTask',
+        outcome: 'stopped',
+        detail: 'ok',
+      },
+    ],
+    logs: [
+      '[2026-12-02 18:39:50] [INFO] SwipeReaper v1.0.0 starting',
+      '[2026-12-02 18:40:00] [WARN] logcat stream disconnected; reconnecting in 1s',
+    ],
+    ...overrides,
+  };
+}
+
+function makeValidApps() {
+  return {
+    ok: true,
+    mode: 'whitelist',
+    apps: [
+      {
+        pkg: 'com.tencent.mm',
+        thirdParty: true,
+        whitelisted: true,
+        blacklisted: false,
+        coreProtected: false,
+        defaultLauncher: false,
+        activeIme: false,
+        target: false,
+      },
+      {
+        pkg: 'com.example.game',
+        thirdParty: true,
+        whitelisted: false,
+        blacklisted: false,
+        coreProtected: false,
+        defaultLauncher: false,
+        activeIme: false,
+        target: true,
+      },
+      {
+        pkg: 'com.android.systemui',
+        thirdParty: false,
+        whitelisted: false,
+        blacklisted: false,
+        coreProtected: true,
+        defaultLauncher: false,
+        activeIme: false,
+        target: false,
+      },
+    ],
+  };
+}
+
+test('package validator, core-protection check, and buildCommand allowlist reject unsafe inputs', () => {
+  assert.equal(isValidPackageName('com.tencent.mm'), true);
+  assert.equal(isValidPackageName('io.github.foo_bar2.app'), true);
+  assert.equal(isValidPackageName('invalid'), false);
+  assert.equal(isValidPackageName('com.bad;rm'), false);
+
+  assert.equal(isCoreProtectedPackage('android'), true);
+  assert.equal(isCoreProtectedPackage('com.android.systemui'), true);
+  assert.equal(isCoreProtectedPackage('io.github.a13e300.ksuwebui'), true);
+  assert.equal(isCoreProtectedPackage('com.dergoogler.mmrl.wx'), true);
+  assert.equal(isCoreProtectedPackage('org.lsposed.manager'), true);
+  assert.equal(isCoreProtectedPackage('com.android.providers.media'), true);
+  assert.equal(isCoreProtectedPackage('com.tencent.mm'), false);
+
+  assert.match(buildCommand('status'), /control\.sh status$/);
+  assert.match(buildCommand('toggle-pause'), /control\.sh toggle-pause$/);
+  assert.match(buildCommand('set-config', ['MODE', 'blacklist']), /set-config MODE blacklist$/);
+  assert.match(buildCommand('set-config', ['DELAY_MS', '1500']), /set-config DELAY_MS 1500$/);
+  assert.match(buildCommand('list-toggle', ['whitelist', 'com.tencent.mm']), /list-toggle whitelist com\.tencent\.mm$/);
+  assert.match(buildCommand('list-remove', ['blacklist', 'com.android.systemui']), /list-remove blacklist com\.android\.systemui$/);
+
+  // Stateful toString() object must not bypass validation via double coercion
+  let calls = 0;
+  const evilPkg = {
+    toString() {
+      calls += 1;
+      return calls === 1 ? 'com.tencent.mm' : 'com.tencent.mm;id';
+    },
+  };
+  assert.equal(buildCommand('list-add', ['whitelist', evilPkg]).endsWith('com.tencent.mm'), true);
+
+  assert.throws(() => buildCommand('set-config', ['DELAY_MS', '50']));
+  assert.throws(() => buildCommand('set-config', ['DELAY_MS', '99999']));
+  assert.throws(() => buildCommand('set-config', ['MODE', 'invalid']));
+  assert.throws(() => buildCommand('list-add', ['whitelist', 'com.evil;id']));
+  assert.throws(() => buildCommand('exec-raw', ['whoami']));
+});
+
+test('validateStatus, validateApps, and createApiClient enforce schema, FIFO serialization, and timeout safety', async () => {
+  const valid = makeValidStatus();
+  assert.equal(validateStatus(valid), valid);
+  assert.throws(() => validateStatus({ ...valid, config: { ...valid.config, mode: 'other' } }));
+  assert.throws(() => validateStatus({ ...valid, daemon: { ...valid.daemon, protectedImes: 'bad' } }));
+  assert.throws(() => validateStatus({ ...valid, history: [null] }));
+  assert.throws(() => validateStatus({ ...valid, logs: [123] }));
+
+  const apps = makeValidApps();
+  assert.equal(validateApps(apps), apps);
+  assert.throws(() => validateApps({ ok: true, apps: [{ pkg: 123 }] }));
+
+  const noBridge = createApiClient(() => Promise.resolve({ errno: 0, stdout: '{}' }), () => false);
+  await assert.rejects(() => noBridge('status'), /KernelSU.*APatch/);
+
+  let mode = 'fail';
+  const client = createApiClient(
+    () => {
+      if (mode === 'fail') {
+        return Promise.resolve({ errno: 1, stdout: JSON.stringify({ ok: false, message: '拒绝访问' }) });
+      }
+      return Promise.resolve({ errno: 0, stdout: JSON.stringify(makeValidStatus()) });
+    },
+    () => true,
+  );
+  await assert.rejects(() => client('status'), /拒绝访问/);
+  mode = 'ok';
+  const res = await client('status');
+  assert.equal(res.daemon.pid, 2468);
+
+  // Verify FIFO serialization & timeout holding lock until prior executor finishes
+  let activeExec = 0;
+  let maxConcurrent = 0;
+  const order = [];
+  let releaseFirst;
+  const firstGate = new Promise(r => { releaseFirst = r; });
+
+  const fifoClient = createApiClient(
+    async cmd => {
+      activeExec += 1;
+      maxConcurrent = Math.max(maxConcurrent, activeExec);
+      order.push(cmd.split(' ').pop());
+      try {
+        if (cmd.endsWith('clear-logs')) {
+          await firstGate;
+        }
+        return { errno: 0, stdout: JSON.stringify(cmd.endsWith('status') ? makeValidStatus() : { ok: true, message: 'ok' }) };
+      } finally {
+        activeExec -= 1;
+      }
+    },
+    () => true,
+    { timeoutMs: 30 },
+  );
+
+  const p1 = fifoClient('clear-logs');
+  const p2 = fifoClient('status');
+  await assert.rejects(() => p1, /超时/);
+  await assert.rejects(() => p2, /超时/);
+  // While first exec is still held, second exec must NOT have run concurrently.
+  assert.equal(maxConcurrent, 1);
+  assert.deepEqual(order, ['clear-logs']);
+
+  releaseFirst();
+  await new Promise(r => setTimeout(r, 15));
+  const p3 = await fifoClient('status');
+  assert.equal(p3.ok, true);
+  assert.equal(maxConcurrent, 1);
+});
+
+test('enrichAppLabels chunks asynchronously, skips cached labels, and recovers from failing slices', async () => {
+  const prevKsu = globalThis.ksu;
+  const queries = [];
+  globalThis.ksu = {
+    pm() {
+      return {
+        version: () => 2,
+        getPackagesInfo(json) {
+          const pkgs = JSON.parse(json);
+          queries.push(pkgs);
+          if (pkgs.includes('com.missing.app')) {
+            throw new Error('NameNotFoundException');
+          }
+          return JSON.stringify(pkgs.map(p => ({ packageName: p, appLabel: `Label:${p}` })));
+        },
+      };
+    },
+  };
+  try {
+    const existing = new Map([['com.cached.app', 'Cached']]);
+    const batches = [];
+    const result = await enrichAppLabels(
+      ['com.cached.app', 'com.a.one', 'com.missing.app', 'com.b.two'],
+      {
+        existingLabels: existing,
+        batchSize: 3,
+        yieldFn: () => Promise.resolve(),
+        onBatch: m => batches.push(new Map(m)),
+      },
+    );
+    assert.equal(result.has('com.cached.app'), false);
+    assert.equal(result.get('com.a.one'), 'Label:com.a.one');
+    assert.equal(result.get('com.b.two'), 'Label:com.b.two');
+    assert.equal(result.has('com.missing.app'), false);
+    assert.equal(batches.length, 1);
+    assert.ok(!queries.some(q => q.includes('com.cached.app')));
+  } finally {
+    if (prevKsu === undefined) delete globalThis.ksu;
+    else globalThis.ksu = prevKsu;
+  }
+});
+
+test('UI formatters, filters, luminance parser, and theme resolver behave consistently', () => {
+  assert.equal(formatClock(0), '—');
+  assert.match(formatClock(1700000000), /^\d{2}:\d{2}:\d{2}$/);
+  assert.equal(formatOutcome('stopped', 'ok').tone, 'ok');
+  assert.equal(formatOutcome('skipped', 'active-audio').label, '已跳过 · 正在播放音频');
+  assert.equal(formatOutcome('error', 'exit=1').label, '强停失败 · exit=1');
+  assert.equal(formatOutcome('error', 'fail').tone, 'bad');
+
+  const lines = ['[1] [INFO] ok', '[2] [WARN] reconnecting', '[3] [ERROR] failed'];
+  assert.equal(classifyLogLine(lines[1]), 'warn');
+  assert.equal(classifyLogLine(lines[2]), 'error');
+  assert.deepEqual(filterLogs(lines, '', false), [lines[2], lines[1], lines[0]]);
+  assert.deepEqual(filterLogs(lines, '', true), [lines[2], lines[1]]);
+
+  const apps = [
+    ...makeValidApps().apps,
+    {
+      pkg: 'com.vendor.sysbloat',
+      thirdParty: false,
+      whitelisted: false,
+      blacklisted: true,
+      coreProtected: false,
+      defaultLauncher: false,
+      activeIme: false,
+      target: true,
+    },
+  ];
+  assert.equal(filterApps(apps, '', 'checked', 'whitelist').length, 2);
+  assert.equal(filterApps(apps, 'systemui', 'all', 'whitelist').length, 1);
+  assert.equal(filterApps(apps, '', 'system', 'whitelist').length, 2);
+
+  assert.equal(parseColorLuminance('#00000000'), null);
+  assert.equal(parseColorLuminance('rgba(0, 0, 0, 0)'), null);
+  assert.equal(parseColorLuminance('transparent'), null);
+  assert.ok(parseColorLuminance('hsl(0, 0%, 100%)') > 0.99);
+  assert.ok(parseColorLuminance('hsl(0, 0%, 0%)') < 0.01);
+
+  assert.equal(resolveEffectiveTheme('auto', 'dark', 'light', false), 'dark');
+  assert.equal(resolveEffectiveTheme('auto', 'light', 'dark', false), 'dark');
+  assert.equal(resolveEffectiveTheme('auto', 'light', 'dark', true), 'light');
+  assert.equal(resolveEffectiveTheme('dark', 'light', 'light', true), 'dark');
+});
+
+class FakeClassList {
+  constructor() { this.set = new Set(); }
+  add(...names) { names.forEach(n => this.set.add(n)); }
+  remove(...names) { names.forEach(n => this.set.delete(n)); }
+  toggle(name, force) {
+    if (force === undefined) {
+      if (this.set.has(name)) { this.set.delete(name); return false; }
+      this.set.add(name); return true;
+    }
+    if (force) this.set.add(name); else this.set.delete(name);
+    return Boolean(force);
+  }
+  contains(name) { return this.set.has(name); }
+}
+
+function toCamel(attr) {
+  return attr.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+}
+
+function matchesSelector(node, selector) {
+  if (!selector) return false;
+  let rest = selector.trim();
+  const idMatch = rest.match(/#([A-Za-z0-9_-]+)/);
+  if (idMatch) {
+    if (node.id !== idMatch[1]) return false;
+    rest = rest.replace(idMatch[0], '');
+  }
+  const attrMatches = [...rest.matchAll(/\[([A-Za-z0-9_-]+)(?:=["']?([^"'\]]*)["']?)?\]/g)];
+  for (const m of attrMatches) {
+    const attrName = m[1];
+    const expected = m[2];
+    let val = node.getAttribute(attrName);
+    if (val === null && attrName.startsWith('data-')) {
+      const dsKey = toCamel(attrName.slice(5));
+      if (dsKey in node.dataset) val = String(node.dataset[dsKey]);
+    }
+    if (val === null) return false;
+    if (expected !== undefined && val !== expected) return false;
+    rest = rest.replace(m[0], '');
+  }
+  const classMatches = [...rest.matchAll(/\.([A-Za-z0-9_-]+)/g)];
+  for (const m of classMatches) {
+    const classes = String(node.className).split(/\s+/).filter(Boolean);
+    if (!classes.includes(m[1])) return false;
+  }
+  return Boolean(idMatch || attrMatches.length || classMatches.length);
+}
+
+class FakeElement {
+  constructor(tagName = 'div', id = '') {
+    this.tagName = tagName.toUpperCase();
+    this.id = id;
+    this.className = '';
+    this.classList = new FakeClassList();
+    this.attributes = new Map();
+    this.dataset = {};
+    this.style = {};
+    this.children = [];
+    this.parentNode = null;
+    this.listeners = new Map();
+    this.hidden = false;
+    this.disabled = false;
+    this.checked = false;
+    this.value = '';
+    this.tabIndex = 0;
+    this.scrollTop = 0;
+    this._text = '';
+  }
+  get textContent() {
+    if (this.children.length === 0) return this._text;
+    return this._text + this.children.map(c => c.textContent).join('');
+  }
+  set textContent(v) {
+    this._text = String(v ?? '');
+    this.children = [];
+  }
+  setAttribute(k, v) {
+    this.attributes.set(k, String(v));
+    if (k === 'id') this.id = String(v);
+    if (k === 'class') this.className = String(v);
+    if (k.startsWith('data-')) this.dataset[toCamel(k.slice(5))] = String(v);
+  }
+  getAttribute(k) {
+    if (k === 'id') return this.id;
+    return this.attributes.has(k) ? this.attributes.get(k) : null;
+  }
+  appendChild(child) {
+    if (child.tagName === 'FRAGMENT') {
+      for (const nested of child.children) this.appendChild(nested);
+      return child;
+    }
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+  removeChild(child) {
+    const idx = this.children.indexOf(child);
+    if (idx >= 0) {
+      this.children.splice(idx, 1);
+      child.parentNode = null;
+    }
+    return child;
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this._text = '';
+    for (const node of nodes) this.appendChild(node);
+  }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  dispatchEvent(ev) {
+    ev.target = ev.target || this;
+    ev.preventDefault = ev.preventDefault || (() => {});
+    for (const fn of this.listeners.get(ev.type) || []) fn(ev);
+    if (this.parentNode) this.parentNode.dispatchEvent(ev);
+  }
+  click() { this.dispatchEvent({ type: 'click', target: this }); }
+  closest(selector) {
+    let cur = this;
+    while (cur) {
+      if (matchesSelector(cur, selector)) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+  querySelectorAll(selector) {
+    const out = [];
+    const walk = node => {
+      for (const child of node.children) {
+        if (matchesSelector(child, selector)) out.push(child);
+        walk(child);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  focus() {}
+}
+
+function createFakeDoc() {
+  const byId = new Map();
+  const root = new FakeElement('body');
+  const docListeners = new Map();
+  const reg = (tag, id, cls = '', attrs = {}) => {
+    const el = new FakeElement(tag, id);
+    if (cls) el.className = cls;
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    if (id) byId.set(id, el);
+    root.appendChild(el);
+    return el;
+  };
+
+  reg('span', 'connection-pill');
+  const themeBtn = reg('button', 'btn-theme');
+  for (const t of ['auto', 'light', 'dark']) {
+    const svg = new FakeElement('svg');
+    svg.dataset.themeIcon = t;
+    themeBtn.appendChild(svg);
+  }
+  reg('button', 'refresh');
+  reg('div', 'error-banner');
+  reg('div', 'hero-card');
+  reg('span', 'status-dot');
+  reg('strong', 'daemon-status');
+  reg('span', 'daemon-pid');
+  reg('span', 'daemon-fw');
+  reg('p', 'daemon-message');
+  reg('button', 'btn-start');
+  reg('button', 'btn-pause');
+  reg('strong', 'stop-count');
+  reg('strong', 'skipped-count');
+  reg('span', 'list-count-label');
+  reg('strong', 'list-count');
+  reg('span', 'active-mode-foot');
+  reg('span', 'updated-at');
+  reg('h2', 'apps-list-title');
+  reg('p', 'apps-mode-hint');
+  reg('button', 'reload-apps');
+  reg('input', 'app-search');
+  for (const f of ['all', 'checked', 'thirdParty', 'system']) {
+    const c = reg('button', '', 'app-filter-chip');
+    c.dataset.appFilter = f;
+  }
+  reg('form', 'manual-pkg-form');
+  const pkgListSelect = reg('select', 'manual-pkg-list');
+  pkgListSelect.value = 'whitelist';
+  reg('input', 'manual-pkg-input');
+  reg('button', 'manual-pkg-add');
+  reg('div', 'apps-list');
+  reg('div', 'apps-pagination');
+
+  reg('p', 'history-count');
+  reg('div', 'history-list');
+  reg('p', 'log-count');
+  reg('button', 'copy-logs');
+  reg('button', 'clear-logs');
+  const clearHint = reg('span', 'clear-hint');
+  clearHint.hidden = true;
+  reg('input', 'log-search');
+  reg('input', 'log-errors-only');
+  reg('div', 'logs');
+
+  for (const m of ['whitelist', 'blacklist']) {
+    const b = reg('button', '', 'mode-seg-btn');
+    b.dataset.modeOption = m;
+  }
+  reg('form', 'delay-form');
+  reg('input', 'delay-input');
+  reg('button', 'save-delay');
+  for (const d of ['300', '500', '800', '1500', '3000']) {
+    const c = reg('button', '', 'chip-btn');
+    c.dataset.delay = d;
+  }
+  reg('button', 'switch-skip-audio', 'switch');
+  reg('button', 'switch-allow-system', 'switch');
+  reg('button', 'switch-purge-uninstall', 'switch');
+  for (const l of ['warn', 'info', 'debug']) {
+    const c = reg('button', '', 'log-level-chip');
+    c.dataset.logLevel = l;
+  }
+  reg('div', 'protected-summary');
+  reg('button', 'btn-restart-daemon');
+  reg('button', 'btn-reset-config');
+  const resetHint = reg('span', 'reset-hint');
+  resetHint.hidden = true;
+
+  reg('button', 'tab-apps', 'tab-btn', { 'aria-controls': 'panel-apps', 'aria-selected': 'true' });
+  reg('button', 'tab-logs', 'tab-btn', { 'aria-controls': 'panel-logs', 'aria-selected': 'false' });
+  reg('button', 'tab-policy', 'tab-btn', { 'aria-controls': 'panel-policy', 'aria-selected': 'false' });
+  reg('span', 'tab-apps-badge');
+  reg('span', 'tab-logs-badge');
+  reg('section', 'panel-apps', 'panel');
+  reg('section', 'panel-logs', 'panel');
+  reg('section', 'panel-policy', 'panel');
+  reg('div', 'toast');
+
+  return {
+    documentElement: new FakeElement('html'),
+    body: root,
+    readyState: 'complete',
+    visibilityState: 'visible',
+    activeElement: null,
+    getElementById: id => byId.get(id) || root.querySelector(`#${id}`),
+    querySelectorAll: sel => root.querySelectorAll(sel),
+    createElement: tag => new FakeElement(tag),
+    createDocumentFragment: () => new FakeElement('fragment'),
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const arr = docListeners.get(type);
+      if (!arr) return;
+      const idx = arr.indexOf(fn);
+      if (idx >= 0) arr.splice(idx, 1);
+    },
+    dispatchDocEvent(type) {
+      for (const fn of [...(docListeners.get(type) || [])]) fn({ type });
+    },
+  };
+}
+
+test('mountApp end-to-end renders status/apps and handles pause, list toggle, and reset confirmation', async () => {
+  const doc = createFakeDoc();
+  const calls = [];
+  const statusData = makeValidStatus();
+  const appsData = makeValidApps();
+
+  const api = async (cmd, ...args) => {
+    calls.push([cmd, ...args]);
+    if (cmd === 'status') return structuredClone(statusData);
+    if (cmd === 'apps') return structuredClone(appsData);
+    if (cmd === 'toggle-pause') {
+      statusData.daemon.paused = !statusData.daemon.paused;
+      return { ok: true, message: statusData.daemon.paused ? '已暂停划卡自动强停' : '已恢复划卡自动强停' };
+    }
+    if (cmd === 'list-toggle') {
+      const target = appsData.apps.find(a => a.pkg === args[1]);
+      if (target) {
+        if (args[0] === 'whitelist') {
+          target.whitelisted = !target.whitelisted;
+          if (target.whitelisted && !statusData.whitelist.includes(args[1])) statusData.whitelist.push(args[1]);
+          if (!target.whitelisted) statusData.whitelist = statusData.whitelist.filter(p => p !== args[1]);
+        } else {
+          target.blacklisted = !target.blacklisted;
+          if (target.blacklisted && !statusData.blacklist.includes(args[1])) statusData.blacklist.push(args[1]);
+          if (!target.blacklisted) statusData.blacklist = statusData.blacklist.filter(p => p !== args[1]);
+        }
+      }
+      return { ok: true, message: 'updated' };
+    }
+    if (cmd === 'set-config' && args[0] === 'DELAY_MS') {
+      statusData.config.delayMs = Number(args[1]);
+      return { ok: true, message: 'updated' };
+    }
+    if (cmd === 'clear-logs') {
+      statusData.logs = [];
+      statusData.history = [];
+      return { ok: true, message: 'cleared' };
+    }
+    return { ok: true, message: 'ok' };
+  };
+
+  const ctrl = mountApp(doc, api, { autoPollMs: 0, nowSec: () => 1700000100 });
+  await new Promise(r => setTimeout(r, 20));
+
+  assert.equal(doc.getElementById('daemon-status').textContent, '监听运行中');
+  assert.equal(doc.getElementById('stop-count').textContent, '5');
+  assert.equal(doc.getElementById('apps-list').querySelectorAll('.switch').length, 3);
+
+  // Upgraded querySelectorAll verifies delay preset buttons actually work
+  const preset1500 = doc.querySelectorAll('.chip-btn[data-delay="1500"]')[0];
+  assert.ok(preset1500);
+  preset1500.click();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(statusData.config.delayMs, 1500);
+  assert.equal(preset1500.getAttribute('aria-pressed'), 'true');
+
+  // Toggle pause
+  doc.getElementById('btn-pause').click();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(doc.getElementById('daemon-status').textContent, '监听已暂停');
+
+  // Switch tab to logs & verify two-step clear-logs arming + log wording
+  doc.getElementById('tab-logs').click();
+  assert.equal(doc.getElementById('panel-logs').hidden, false);
+  assert.equal(doc.getElementById('panel-apps').hidden, true);
+  assert.match(doc.getElementById('history-list').textContent, /com\.example\.game/);
+  assert.match(doc.getElementById('log-count').textContent, /^最近 2 条日志/);
+
+  doc.getElementById('clear-logs').click();
+  assert.equal(doc.getElementById('clear-hint').hidden, false);
+  assert.ok(!calls.some(c => c[0] === 'clear-logs'));
+  doc.getElementById('clear-logs').click();
+  await new Promise(r => setTimeout(r, 20));
+  assert.ok(calls.some(c => c[0] === 'clear-logs'));
+  assert.equal(doc.getElementById('clear-hint').hidden, true);
+
+  // Two-step reset-config guard
+  doc.getElementById('btn-reset-config').click();
+  assert.equal(doc.getElementById('reset-hint').hidden, false);
+  assert.ok(!calls.some(c => c[0] === 'reset-config'));
+
+  doc.getElementById('btn-reset-config').click();
+  await new Promise(r => setTimeout(r, 20));
+  assert.ok(calls.some(c => c[0] === 'reset-config'));
+
+  ctrl.destroy();
+});
+
+test('MODE=whitelist + ALLOW_SYSTEM_APPS=true routes system app switches to blacklist, blocks protected add, and paginates >200 apps', async () => {
+  const doc = createFakeDoc();
+  const calls = [];
+  const statusData = makeValidStatus({
+    config: {
+      mode: 'whitelist',
+      delayMs: 800,
+      skipActiveAudio: true,
+      allowSystemApps: true,
+      logLevel: 'info',
+      purgeOnUninstall: false,
+    },
+    whitelist: ['com.tencent.mm', 'com.android.systemui'],
+    blacklist: [],
+  });
+  const manyApps = Array.from({ length: 220 }, (_, i) => ({
+    pkg: `com.example.pkg${String(i).padStart(3, '0')}`,
+    thirdParty: true,
+    whitelisted: false,
+    blacklisted: false,
+    coreProtected: false,
+    defaultLauncher: false,
+    activeIme: false,
+    target: true,
+  }));
+  const appsData = {
+    ok: true,
+    mode: 'whitelist',
+    apps: [
+      {
+        pkg: 'com.tencent.mm',
+        thirdParty: true,
+        whitelisted: true,
+        blacklisted: false,
+        coreProtected: false,
+        defaultLauncher: false,
+        activeIme: false,
+        target: false,
+      },
+      {
+        pkg: 'com.vendor.sysbloat',
+        thirdParty: false,
+        whitelisted: false,
+        blacklisted: false,
+        coreProtected: false,
+        defaultLauncher: false,
+        activeIme: false,
+        target: false,
+      },
+      {
+        pkg: 'com.android.systemui',
+        thirdParty: false,
+        whitelisted: true,
+        blacklisted: false,
+        coreProtected: true,
+        defaultLauncher: false,
+        activeIme: false,
+        target: false,
+      },
+      ...manyApps,
+    ],
+  };
+
+  let failApps = false;
+  const api = async (cmd, ...args) => {
+    calls.push([cmd, ...args]);
+    if (cmd === 'status') return structuredClone(statusData);
+    if (cmd === 'apps') {
+      if (failApps) throw new Error('apps timeout');
+      return structuredClone(appsData);
+    }
+    if (cmd === 'list-toggle' || cmd === 'list-add') {
+      const [listName, pkg] = args;
+      const listArr = listName === 'whitelist' ? statusData.whitelist : statusData.blacklist;
+      const appObj = appsData.apps.find(a => a.pkg === pkg);
+      if (cmd === 'list-add' || !listArr.includes(pkg)) {
+        if (!listArr.includes(pkg)) listArr.push(pkg);
+        if (appObj) appObj[listName === 'whitelist' ? 'whitelisted' : 'blacklisted'] = true;
+      } else {
+        statusData[listName] = listArr.filter(p => p !== pkg);
+        if (appObj) appObj[listName === 'whitelist' ? 'whitelisted' : 'blacklisted'] = false;
+      }
+      return { ok: true, message: 'ok' };
+    }
+    if (cmd === 'list-remove') {
+      const [listName, pkg] = args;
+      statusData[listName] = statusData[listName].filter(p => p !== pkg);
+      const appObj = appsData.apps.find(a => a.pkg === pkg);
+      if (appObj) appObj[listName === 'whitelist' ? 'whitelisted' : 'blacklisted'] = false;
+      return { ok: true, message: 'removed' };
+    }
+    if (cmd === 'reset-config') {
+      statusData.config.allowSystemApps = false;
+      return { ok: true, message: 'reset' };
+    }
+    return { ok: true, message: 'ok' };
+  };
+
+  const ctrl = mountApp(doc, api, { autoPollMs: 0 });
+  await new Promise(r => setTimeout(r, 25));
+
+  // Initial pagination caps at 200 and exposes Load More
+  assert.equal(doc.getElementById('apps-list').querySelectorAll('.switch').length, 200);
+  const loadMoreBtn = doc.getElementById('apps-load-more');
+  assert.ok(loadMoreBtn);
+  loadMoreBtn.click();
+  assert.equal(doc.getElementById('apps-list').querySelectorAll('.switch').length, 223);
+
+  // Non-protected system app switch routes to blacklist in whitelist mode
+  const sysSwitch = doc.querySelectorAll('.switch[data-pkg="com.vendor.sysbloat"]')[0];
+  assert.ok(sysSwitch);
+  assert.equal(sysSwitch.dataset.listKey, 'blacklist');
+  assert.equal(sysSwitch.disabled, false);
+  sysSwitch.click();
+  await new Promise(r => setTimeout(r, 25));
+  assert.ok(calls.some(c => c[0] === 'list-toggle' && c[1] === 'blacklist' && c[2] === 'com.vendor.sysbloat'));
+  assert.ok(statusData.blacklist.includes('com.vendor.sysbloat'));
+
+  // Trapped core-protected item already in whitelist.txt remains removable via list-remove
+  const trappedSwitch = doc.querySelectorAll('.switch[data-pkg="com.android.systemui"]')[0];
+  assert.ok(trappedSwitch);
+  assert.equal(trappedSwitch.disabled, false);
+  assert.equal(trappedSwitch.dataset.actionMode, 'remove');
+  trappedSwitch.click();
+  await new Promise(r => setTimeout(r, 25));
+  assert.ok(calls.some(c => c[0] === 'list-remove' && c[1] === 'whitelist' && c[2] === 'com.android.systemui'));
+
+  // Manual add rejects core-protected & active launcher/IME while preserving input
+  doc.getElementById('manual-pkg-input').value = 'io.github.a13e300.ksuwebui';
+  doc.getElementById('manual-pkg-form').dispatchEvent({ type: 'submit' });
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(doc.getElementById('manual-pkg-input').value, 'io.github.a13e300.ksuwebui');
+  assert.ok(!calls.some(c => c[0] === 'list-add' && c[2] === 'io.github.a13e300.ksuwebui'));
+
+  // Manual add explicitly targeting blacklist works in whitelist mode
+  doc.getElementById('manual-pkg-list').value = 'blacklist';
+  doc.getElementById('manual-pkg-input').value = 'com.vendor.extra';
+  doc.getElementById('manual-pkg-form').dispatchEvent({ type: 'submit' });
+  await new Promise(r => setTimeout(r, 25));
+  assert.ok(calls.some(c => c[0] === 'list-add' && c[1] === 'blacklist' && c[2] === 'com.vendor.extra'));
+  assert.equal(doc.getElementById('manual-pkg-input').value, '');
+
+  // Even if apps query fails on reset-config, reconcileAppsWithStatus keeps system switches aligned with status
+  failApps = true;
+  doc.getElementById('btn-reset-config').click();
+  doc.getElementById('btn-reset-config').click();
+  await new Promise(r => setTimeout(r, 25));
+  const afterReset = reconcileAppsWithStatus(appsData, statusData);
+  const sysAfter = afterReset.find(a => a.pkg === 'com.vendor.sysbloat');
+  assert.equal(sysAfter.target, false);
+
+  ctrl.destroy();
+});
+
+test('disabled/stopped daemon guards, visibilitychange resync, and matchMedia theme updates work cleanly', async () => {
+  const prevWindow = globalThis.window;
+  let mediaDark = false;
+  let mediaHandler = null;
+  globalThis.window = {
+    matchMedia(q) {
+      return {
+        get matches() {
+          return q.includes('dark') ? mediaDark : !mediaDark;
+        },
+        addEventListener(ev, fn) { if (ev === 'change') mediaHandler = fn; },
+        removeEventListener() { mediaHandler = null; },
+      };
+    },
+  };
+
+  try {
+    const doc = createFakeDoc();
+    let statusCalls = 0;
+    const statusData = makeValidStatus({
+      daemon: { running: false, pid: 0, paused: false, disabled: true },
+    });
+
+    const api = async cmd => {
+      if (cmd === 'status') {
+        statusCalls += 1;
+        return structuredClone(statusData);
+      }
+      if (cmd === 'apps') return makeValidApps();
+      return { ok: true, message: 'ok' };
+    };
+
+    const ctrl = mountApp(doc, api, { autoPollMs: 5000 });
+    await new Promise(r => setTimeout(r, 25));
+
+    // When disabled, start/pause/restart are all disabled
+    assert.equal(doc.getElementById('btn-start').hidden, true);
+    assert.equal(doc.getElementById('btn-start').disabled, true);
+    assert.equal(doc.getElementById('btn-pause').disabled, true);
+    assert.equal(doc.getElementById('btn-restart-daemon').disabled, true);
+
+    // System dark mode change event updates theme polarity live
+    assert.equal(doc.documentElement.dataset.theme, 'light');
+    mediaDark = true;
+    mediaHandler();
+    assert.equal(doc.documentElement.dataset.theme, 'dark');
+
+    // visibilitychange to hidden -> visible triggers immediate resync
+    const before = statusCalls;
+    doc.visibilityState = 'hidden';
+    doc.dispatchDocEvent('visibilitychange');
+    doc.visibilityState = 'visible';
+    doc.dispatchDocEvent('visibilitychange');
+    await new Promise(r => setTimeout(r, 20));
+    assert.ok(statusCalls > before);
+
+    ctrl.destroy();
+    assert.equal(mediaHandler, null);
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});
