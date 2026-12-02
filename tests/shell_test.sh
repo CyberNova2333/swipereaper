@@ -319,6 +319,325 @@ sr_test_shell "$MOD_DIR/control.sh" reset-config >/dev/null
 grep -Fxq 'MODE=whitelist' "$STATE_DIR/config.conf"
 grep -Fxq 'DELAY_MS=800' "$STATE_DIR/config.conf"
 
+echo "==> 6b. Test atomic batch configuration, revisions, retries, and concurrent CAS"
+node - "$SR_TEST_SHELL" "$SR_TEST_SHELL_KIND" "$MOD_DIR" "$STATE_DIR" <<'JS'
+const fs = require('fs');
+const path = require('path');
+const assert = require('assert/strict');
+const { spawn, spawnSync } = require('child_process');
+const [shell, kind, mod, state] = process.argv.slice(2);
+const prefix = kind === 'busybox' ? ['sh'] : kind === 'posix' ? ['--posix'] : [];
+const control = path.join(mod, 'control.sh');
+const common = path.join(mod, 'lib/common.sh');
+const conf = path.join(state, 'config.conf');
+const originalCommon = fs.readFileSync(common, 'utf8');
+const traces = {
+  locks: path.join(state, 'batch-locks'),
+  writes: path.join(state, 'batch-writes'),
+  notifications: path.join(state, 'batch-notifications'),
+};
+const env = { ...process.env, SR_BATCH_FAIL_WRITE: '0', SR_BATCH_FAIL_READ: '0' };
+function decode(result) {
+  assert.equal(result.error, undefined);
+  assert.equal(result.signal, null);
+  let data;
+  try { data = JSON.parse(result.stdout); }
+  catch { assert.fail('Invalid batch response: ' + result.stdout + ' / ' + result.stderr); }
+  return { status: result.status, data };
+}
+function call(args, extraEnv = {}) {
+  return decode(spawnSync(shell, [...prefix, control, ...args], {
+    env: { ...env, ...extraEnv }, encoding: 'utf8', timeout: 15000,
+  }));
+}
+function readPurgeFlag() {
+  const result = spawnSync(shell, [...prefix, '-c',
+    '. "$1/lib/common.sh"; sr_read_config_val PURGE_ON_UNINSTALL false', '_', mod], {
+    env, encoding: 'utf8', timeout: 15000,
+  });
+  assert.equal(result.status, 0);
+  return result.stdout.trim();
+}
+function callAsync(args, extraEnv = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(shell, [...prefix, control, ...args], {
+      env: { ...env, ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', b => { stdout += b; });
+    child.stderr.on('data', b => { stderr += b; });
+    child.on('error', reject);
+    child.on('close', (status, signal) => resolve(decode({ status, signal, stdout, stderr })));
+  });
+}
+function args(base, values) { return ['apply-config', base, ...values.map(String)]; }
+function config(values) {
+  const [mode, delayMs, skipActiveAudio, allowSystemApps, purgeOnUninstall, logLevel] = values;
+  return { mode, delayMs: Number(delayMs), skipActiveAudio: skipActiveAudio === 'true',
+    allowSystemApps: allowSystemApps === 'true', purgeOnUninstall: purgeOnUninstall === 'true', logLevel };
+}
+function revision(values) { return 'v1:' + values.join(':'); }
+function snapshot() {
+  const stat = fs.statSync(conf, { bigint: true });
+  return { text: fs.readFileSync(conf, 'utf8'), ino: stat.ino, mtimeNs: stat.mtimeNs };
+}
+function resetTraces() { for (const file of Object.values(traces)) fs.writeFileSync(file, ''); }
+function count(name) { return fs.readFileSync(traces[name], 'utf8').trim().split('\n').filter(Boolean).length; }
+function getStatus() {
+  const result = call(['status']);
+  assert.equal(result.status, 0);
+  assert.equal(result.data.ok, true);
+  const c = result.data.config;
+  assert.equal(result.data.configRevision, revision([
+    c.mode, c.delayMs, c.skipActiveAudio, c.allowSystemApps, c.purgeOnUninstall, c.logLevel,
+  ]));
+  return result.data;
+}
+async function race(valuesA, valuesB, extraEnv) {
+  const base = getStatus().configRevision;
+  resetTraces();
+  const results = await Promise.all([
+    callAsync(args(base, valuesA), extraEnv),
+    callAsync(args(base, valuesB), extraEnv),
+  ]);
+  const winner = results.findIndex(r => r.status === 0 && r.data.ok && r.data.changed);
+  assert.ok(winner >= 0);
+  const loser = results[1 - winner];
+  assert.equal(loser.status, 1);
+  assert.equal(loser.data.code, 'CONFIG_CONFLICT');
+  const expected = config(winner === 0 ? valuesA : valuesB);
+  assert.deepEqual(getStatus().config, expected);
+  assert.deepEqual(loser.data.config, expected);
+  assert.equal(count('locks'), 2);
+  assert.equal(count('writes'), 1);
+  assert.equal(count('notifications'), 1);
+}
+async function main() {
+  assert.ok(originalCommon.includes('sr_lock_acquire() {'));
+  fs.writeFileSync(common, originalCommon.replace('sr_lock_acquire() {', '_test_original_lock_acquire() {') + [
+    '',
+    'sr_lock_acquire() {',
+    '    printf "lock\\n" >> "$STATE/batch-locks"',
+    '    _test_original_lock_acquire',
+    '}',
+    'sr_signal_daemon() {',
+    '    [ "$1" = HUP ] || return 1',
+    '    printf "HUP\\n" >> "$STATE/batch-notifications"',
+    '}',
+    // A shell function also observes BusyBox ash's built-in mv; PATH mocks do not.
+    'mv() {',
+    '    for _test_mv_dest do :; done',
+    '    if [ "$_test_mv_dest" = "$STATE/config.conf" ]; then',
+    '        printf "write\\n" >> "$STATE/batch-writes"',
+    '        [ "$SR_BATCH_FAIL_WRITE" != 1 ] || return 1',
+    '    fi',
+    '    command mv "$@"',
+    '}',
+    'tr() {',
+    '    if [ "$SR_BATCH_FAIL_READ" = 1 ] && [ "$1" = "\\000" ]; then',
+    '        printf "MODE=blacklist\\n"',
+    '        return 1',
+    '    fi',
+    '    command tr "$@"',
+    '}',
+    '',
+  ].join('\n'));
+  try {
+    fs.writeFileSync(conf, [
+      '  # preserved configuration comment',
+      'FUTURE_KEY=keep',
+      'MODE=WHITELIST',
+      'MODE=invalid',
+      'DELAY_MS=00800',
+      'SKIP_ACTIVE_AUDIO=" true "',
+      'ALLOW_SYSTEM_APPS=false',
+      'PURGE_ON_UNINSTALL=false',
+      'LOG_LEVEL=info',
+      '',
+    ].join('\n'));
+    const base = getStatus().configRevision;
+    assert.equal(base, 'v1:whitelist:800:true:false:false:info');
+    const desired = ['blacklist', '1200', 'false', 'true', 'true', 'debug'];
+    resetTraces();
+    const changed = call(args(base, desired));
+    assert.equal(changed.status, 0);
+    assert.equal(changed.data.ok, true);
+    assert.equal(changed.data.changed, true);
+    assert.equal(changed.data.configRevision, revision(desired));
+    assert.deepEqual(changed.data.config, config(desired));
+    assert.equal(count('locks'), 1);
+    assert.equal(count('writes'), 1);
+    assert.equal(count('notifications'), 1);
+    const lines = fs.readFileSync(conf, 'utf8').split('\n');
+    assert.ok(lines.includes('  # preserved configuration comment'));
+    assert.ok(lines.includes('FUTURE_KEY=keep'));
+    ['MODE', 'DELAY_MS', 'SKIP_ACTIVE_AUDIO', 'ALLOW_SYSTEM_APPS', 'PURGE_ON_UNINSTALL', 'LOG_LEVEL']
+      .forEach((key, i) => {
+        assert.equal(lines.filter(line => line.startsWith(key + '=')).length, 1);
+        assert.ok(lines.includes(key + '=' + desired[i]));
+      });
+    assert.deepEqual(getStatus().config, config(desired));
+
+    const unchanged = snapshot();
+    resetTraces();
+    const retry = call(args(base, desired));
+    assert.equal(retry.status, 0);
+    assert.equal(retry.data.changed, false);
+    assert.deepEqual(retry.data.config, config(desired));
+    assert.deepEqual(snapshot(), unchanged);
+    assert.equal(count('writes'), 0);
+    assert.equal(count('notifications'), 0);
+
+    const invalidCalls = [
+      args(base, desired).slice(0, -1),
+      [...args(base, desired), 'extra'],
+      args('v1:whitelist:00800:true:false:false:info', desired),
+      args('v1:whitelist:800:true:false:false:info:extra', desired),
+      args('v1:whitelist:800:true:false:false:warning', desired),
+      args('v1:' + '9'.repeat(256), desired),
+      args(base, ['other', ...desired.slice(1)]),
+      args(base, ['blacklist', '00800', ...desired.slice(2)]),
+      args(base, ['blacklist', '30001', ...desired.slice(2)]),
+      args(base, ['blacklist', '9'.repeat(256), ...desired.slice(2)]),
+      args(base, ['blacklist', '1200', 'yes', ...desired.slice(3)]),
+      args(base, ['blacklist', '1200', 'false', 'true', 'true', 'warning']),
+    ];
+    for (const invalid of invalidCalls) {
+      resetTraces();
+      const result = call(invalid);
+      assert.equal(result.status, 1);
+      assert.equal(result.data.code, 'INVALID_ARGUMENT');
+      assert.deepEqual(snapshot(), unchanged);
+      assert.equal(count('locks'), 0);
+      assert.equal(count('writes'), 0);
+      assert.equal(count('notifications'), 0);
+    }
+
+    resetTraces();
+    const conflict = call(args(base, ['whitelist', '1600', 'true', 'false', 'false', 'warn']));
+    assert.equal(conflict.status, 1);
+    assert.equal(conflict.data.code, 'CONFIG_CONFLICT');
+    assert.deepEqual(conflict.data.config, config(desired));
+    assert.equal(conflict.data.configRevision, revision(desired));
+    assert.deepEqual(snapshot(), unchanged);
+    assert.equal(count('writes'), 0);
+    assert.equal(count('notifications'), 0);
+
+    assert.equal(call(['set-config', 'LOG_LEVEL', 'info']).status, 0);
+    const afterLegacy = snapshot();
+    assert.equal(call(args(revision(desired), desired)).data.code, 'CONFIG_CONFLICT');
+    assert.deepEqual(snapshot(), afterLegacy);
+    await race(['whitelist', '1300', 'true', 'false', 'false', 'warn'],
+      ['whitelist', '1400', 'true', 'false', 'false', 'debug'], {});
+    await race(['blacklist', '1500', 'false', 'true', 'false', 'warn'],
+      ['blacklist', '1600', 'false', 'true', 'false', 'debug'], { SWIPEREAPER_DISABLE_FLOCK: '1' });
+
+    const finalBase = getStatus().configRevision;
+    const finalValues = ['whitelist', '1700', 'true', 'false', 'false', 'info'];
+    const beforeFailure = snapshot();
+    resetTraces();
+    const failed = call(args(finalBase, finalValues), { SR_BATCH_FAIL_WRITE: '1' });
+    assert.equal(failed.status, 1);
+    assert.equal(failed.data.code, 'CONFIG_WRITE_FAILED');
+    assert.deepEqual(snapshot(), beforeFailure);
+    assert.equal(count('notifications'), 0);
+    assert.ok(!fs.readdirSync(state).some(name => name.startsWith('.config.conf.tmp.')));
+
+    fs.mkdirSync(path.join(state, '.ctl.lock'));
+    try {
+      resetTraces();
+      const busy = call(args(finalBase, finalValues), { SWIPEREAPER_DISABLE_FLOCK: '1' });
+      assert.equal(busy.status, 1);
+      assert.equal(busy.data.code, 'LOCK_BUSY');
+      assert.deepEqual(snapshot(), beforeFailure);
+      assert.equal(count('writes'), 0);
+      assert.equal(count('notifications'), 0);
+    } finally {
+      fs.rmdirSync(path.join(state, '.ctl.lock'));
+    }
+
+    // Rust trims Unicode White_Space independently of the shell's locale.
+    // Every accepted key must also be recognized and replaced by the batch writer.
+    const whitespace = [0x09, 0x0b, 0x0c, 0x0d, 0x20, 0x85, 0xa0, 0x1680,
+      0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007,
+      0x2008, 0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000];
+    const normalized = ['blacklist', '900', 'false', 'true', 'true', 'warn'];
+    const target = ['whitelist', '1000', 'true', 'false', 'false', 'info'];
+    for (const codePoint of whitespace) {
+      const w = String.fromCodePoint(codePoint);
+      const comment = '# 中文配置 ' + String.fromCodePoint(0x10000, 0x40000, 0x10ffff);
+      fs.writeFileSync(conf, [
+        comment,
+        'MODE=whitelist',
+        'DELAY_MS=800',
+        w + 'MODE' + w + '=' + w + 'BLACKLIST' + w,
+        w + 'DELAY_MS' + w + '=' + w + '900' + w,
+        'SKIP_ACTIVE_AUDIO="' + w + 'false' + w + '"',
+        'ALLOW_SYSTEM_APPS="' + w + 'TRUE' + w + '"',
+        'PURGE_ON_UNINSTALL="' + w + 'YES' + w + '"',
+        w + 'LOG_LEVEL' + w + '=' + w + 'WARNING' + w,
+        w,
+        '',
+      ].join('\n'));
+      const observed = getStatus();
+      assert.deepEqual(observed.config, config(normalized), 'trim U+' + codePoint.toString(16));
+      assert.equal(readPurgeFlag(), 'true');
+      assert.equal(call(['set-config', 'MODE', 'blacklist']).status, 0);
+      assert.deepEqual(getStatus().config, config(normalized));
+      const applied = call(args(observed.configRevision, target));
+      assert.equal(applied.status, 0);
+      assert.equal(applied.data.changed, true);
+      assert.deepEqual(applied.data.config, config(target));
+      assert.deepEqual(getStatus().config, config(target));
+      assert.ok(fs.readFileSync(conf, 'utf8').includes(comment));
+    }
+
+    // Empty or invalid text cannot be mistaken for defaults or acknowledged
+    // as an already applied target: Rust preserves its last valid snapshot.
+    const validBase = getStatus().configRevision;
+    const defaults = ['whitelist', '800', 'true', 'false', 'false', 'info'];
+    const beforeReadFailure = snapshot();
+    resetTraces();
+    assert.equal(call(['status'], { SR_BATCH_FAIL_READ: '1' }).data.code, 'CONFIG_READ_FAILED');
+    assert.equal(call(args(validBase, defaults), { SR_BATCH_FAIL_READ: '1' }).data.code, 'CONFIG_READ_FAILED');
+    assert.deepEqual(snapshot(), beforeReadFailure);
+    assert.equal(count('writes'), 0);
+    assert.equal(count('notifications'), 0);
+    const invalidFiles = [
+      Buffer.alloc(0),
+      Buffer.concat([Buffer.from('MODE=black'), Buffer.from([0]), Buffer.from('list\n')]),
+      Buffer.concat([Buffer.from('PURGE_ON_UNINSTALL=tr'), Buffer.from([0]), Buffer.from('ue\n')]),
+      ...[[0xff], [0x80], [0xc0, 0x80], [0xc2, 0x58, 0xa0], [0xe2, 0x82],
+        [0xed, 0xa0, 0x80], [0xf4, 0x90, 0x80, 0x80]].map(bytes =>
+          Buffer.concat([Buffer.from('MODE=blacklist\nDELAY_MS=900\nPURGE_ON_UNINSTALL=true\n#'), Buffer.from(bytes), Buffer.from('\n')])),
+    ];
+    for (const invalidFile of invalidFiles) {
+      fs.writeFileSync(conf, invalidFile);
+      const before = snapshot();
+      resetTraces();
+      const status = call(['status']);
+      assert.equal(status.status, 1);
+      assert.equal(status.data.code, 'CONFIG_READ_FAILED');
+      const result = call(args(validBase, defaults));
+      assert.equal(result.status, 1);
+      assert.equal(result.data.code, 'CONFIG_READ_FAILED');
+      const legacy = call(['set-config', 'DELAY_MS', '1300']);
+      assert.equal(legacy.status, 1);
+      assert.equal(legacy.data.ok, false);
+      assert.equal(readPurgeFlag(), 'false');
+      assert.deepEqual(snapshot(), before);
+      assert.deepEqual(fs.readFileSync(conf), invalidFile);
+      assert.equal(count('writes'), 0);
+      assert.equal(count('notifications'), 0);
+    }
+  } finally {
+    fs.writeFileSync(common, originalCommon);
+  }
+}
+main().catch(err => { console.error(err); process.exitCode = 1; });
+JS
+sr_test_shell "$MOD_DIR/control.sh" reset-config >/dev/null
+
 echo "==> 7. Test list-toggle/add/remove and core/dynamic protection guards"
 printf 'com.keep.first' > "$STATE_DIR/whitelist.txt"
 sr_test_shell "$MOD_DIR/control.sh" list-add whitelist com.keep.second >/dev/null

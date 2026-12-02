@@ -15,6 +15,10 @@ fi
 fail_json() {
     printf '{"ok":false,"message":'
     sr_json_quote "$1"
+    if [ "$#" -gt 1 ]; then
+        printf ',"code":'
+        sr_json_quote "$2"
+    fi
     printf '}\n'
     exit 1
 }
@@ -29,7 +33,32 @@ if [ "${SWIPEREAPER_ALLOW_NONROOT:-0}" != "1" ] && [ "$(id -u)" != "0" ]; then
     fail_json "需要 root 权限"
 fi
 
+# Reject the entire batch before initialization, locking, or any file writes.
+if [ "${1:-}" = apply-config ]; then
+    [ "$#" -eq 8 ] || fail_json "批量配置参数数量错误" INVALID_ARGUMENT
+    sr_valid_config_revision "$2" || fail_json "配置版本格式无效，请刷新后重试" INVALID_ARGUMENT
+    sr_valid_config_values "$3" "$4" "$5" "$6" "$7" "$8" \
+        || fail_json "配置值无效，请检查模式、延迟、布尔值及日志级别" INVALID_ARGUMENT
+fi
+
 sr_ensure_state_dir || fail_json "初始化配置目录失败"
+
+emit_config_snapshot() {
+    printf '"configRevision":'
+    sr_json_quote "$(sr_config_revision)"
+    printf ',"config":{"mode":'
+    sr_json_quote "$_SR_CONFIG_MODE"
+    printf ',"delayMs":%s,"skipActiveAudio":%s,"allowSystemApps":%s,"purgeOnUninstall":%s,"logLevel":' \
+        "$_SR_CONFIG_DELAY" "$_SR_CONFIG_AUDIO" "$_SR_CONFIG_SYSTEM" "$_SR_CONFIG_PURGE"
+    sr_json_quote "$_SR_CONFIG_LOG"
+    printf '}'
+}
+
+emit_apply_config_result() {
+    printf '{"ok":true,"changed":%s,' "$1"
+    emit_config_snapshot
+    printf '}\n'
+}
 
 emit_json_string_array_lines() {
     _sr_comma=''
@@ -141,18 +170,7 @@ emit_status() {
         _disabled=true
     fi
 
-    _mode=$(sr_to_lower "$(sr_read_config_val MODE whitelist)")
-    case "$_mode" in whitelist|blacklist) : ;; *) _mode=whitelist ;; esac
-    _delay=$(sr_clamp_delay_ms "$(sr_read_config_val DELAY_MS 800)" 800)
-    _audio=$(sr_parse_bool "$(sr_read_config_val SKIP_ACTIVE_AUDIO true)" true)
-    _sysapps=$(sr_parse_bool "$(sr_read_config_val ALLOW_SYSTEM_APPS false)" false)
-    _loglevel=$(sr_to_lower "$(sr_read_config_val LOG_LEVEL info)")
-    case "$_loglevel" in
-        warn|warning) _loglevel=warn ;;
-        info|debug) : ;;
-        *) _loglevel=info ;;
-    esac
-    _purge=$(sr_parse_bool "$(sr_read_config_val PURGE_ON_UNINSTALL false)" false)
+    sr_read_config_snapshot || fail_json "读取配置失败，请稍后重试" CONFIG_READ_FAILED
 
     _stops=$(sr_read_state_field stopCount 0)
     case "$_stops" in ''|*[!0-9]*) _stops=0 ;; esac
@@ -184,12 +202,8 @@ emit_status() {
     sr_json_quote "$_launcher"
     printf ',"protectedImes":[%s]}' "$(emit_imes_json)"
 
-    printf ',"config":{"mode":'
-    sr_json_quote "$_mode"
-    printf ',"delayMs":%s,"skipActiveAudio":%s,"allowSystemApps":%s,"logLevel":' \
-        "$_delay" "$_audio" "$_sysapps"
-    sr_json_quote "$_loglevel"
-    printf ',"purgeOnUninstall":%s}' "$_purge"
+    printf ','
+    emit_config_snapshot
 
     printf ',"whitelist":['
     sr_list_entries "$STATE/whitelist.txt" | emit_json_string_array_lines
@@ -348,6 +362,41 @@ case "$CMD" in
             fail_json "重启守护进程失败"
         fi
         ;;
+    apply-config)
+        # Inputs were validated before initialization. Only this lock governs
+        # the read / compare / single rename transaction for all six values.
+        _apply_base=$2
+        _apply_desired="v1:$3:$4:$5:$6:$7:$8"
+        sr_lock_acquire || fail_json "配置锁忙，请稍后重试" LOCK_BUSY
+        if ! sr_read_config_snapshot; then
+            sr_lock_release
+            fail_json "读取配置失败，未修改配置" CONFIG_READ_FAILED
+        fi
+        _apply_current=$(sr_config_revision)
+        if [ "$_apply_current" = "$_apply_desired" ]; then
+            sr_lock_release
+            emit_apply_config_result false
+        elif [ "$_apply_current" != "$_apply_base" ]; then
+            sr_lock_release
+            printf '{"ok":false,"code":"CONFIG_CONFLICT","message":'
+            sr_json_quote "配置已被其他操作修改，请刷新后重新应用；未覆盖现有配置"
+            printf ','
+            emit_config_snapshot
+            printf '}\n'
+            exit 1
+        else
+            sr_set_config_snapshot "$3" "$4" "$5" "$6" "$7" "$8"
+            if ! sr_write_config_snapshot; then
+                sr_lock_release
+                fail_json "写入配置失败，原配置已保留" CONFIG_WRITE_FAILED
+            fi
+            # Saving succeeds even when the daemon is stopped; inotify/HUP
+            # are notifications, not an acknowledgement of completed reload.
+            sr_signal_daemon HUP 2>/dev/null || true
+            sr_lock_release
+            emit_apply_config_result true
+        fi
+        ;;
     set-config)
         [ "$#" -eq 3 ] || fail_json "参数数量错误"
         _key=$2
@@ -456,6 +505,6 @@ case "$CMD" in
         ok_json "已恢复默认策略配置"
         ;;
     *)
-        fail_json "支持的命令: status | apps | toggle-pause | set-paused | start-daemon | restart-daemon | set-config | list-toggle | list-add | list-remove | clear-logs | reset-config"
+        fail_json "支持的命令: status | apps | toggle-pause | set-paused | start-daemon | restart-daemon | apply-config | set-config | list-toggle | list-add | list-remove | clear-logs | reset-config"
         ;;
 esac

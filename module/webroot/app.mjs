@@ -1,5 +1,8 @@
 import {
   call as defaultCall,
+  CONFIG_KEYS,
+  validateConfig,
+  validateConfigSnapshot,
   enrichAppMeta,
   getAppIconUrl,
   isCoreProtectedPackage,
@@ -407,6 +410,31 @@ async function copyText(doc, text) {
   if (!ok) throw new Error('剪贴板写入失败');
 }
 
+const DEFAULT_CONFIG = Object.freeze({
+  mode: 'whitelist', delayMs: 800, skipActiveAudio: true,
+  allowSystemApps: false, purgeOnUninstall: false, logLevel: 'info',
+});
+
+function makeConfigDraft(config) {
+  return { ...validateConfig(config), delayMs: String(config.delayMs) };
+}
+
+function inspectConfigDraft(draft, baseline) {
+  if (!draft || !baseline) return { dirtyCount: 0, config: null, error: '' };
+  const dirtyCount = CONFIG_KEYS.filter(key => draft[key] !== (
+    key === 'delayMs' ? String(baseline[key]) : baseline[key]
+  )).length;
+  if (!/^[1-9]\d{2,4}$/.test(draft.delayMs)
+      || Number(draft.delayMs) < 100 || Number(draft.delayMs) > 30000) {
+    return { dirtyCount, config: null, error: '请输入 100–30000 之间的规范整数毫秒值' };
+  }
+  try {
+    return { dirtyCount, config: validateConfig({ ...draft, delayMs: Number(draft.delayMs) }), error: '' };
+  } catch (error) {
+    return { dirtyCount, config: null, error: error.message };
+  }
+}
+
 export function mountApp(doc, apiCall = defaultCall, options = {}) {
   const autoPollMs = Number.isFinite(options.autoPollMs) ? options.autoPollMs : 15000;
   const nowFn = options.nowSec || (() => Math.floor(Date.now() / 1000));
@@ -430,6 +458,13 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     themeSegBtns: Array.from(doc.querySelectorAll('.theme-seg-btn')),
     themeModeHint: doc.getElementById('theme-mode-hint'),
     refreshBtn: doc.getElementById('refresh'),
+    applyConfigBtn: doc.getElementById('apply-config'),
+    refreshConfigBtn: doc.getElementById('refresh-config'),
+    cancelConfigRefreshBtn: doc.getElementById('cancel-config-refresh'),
+    configDraftState: doc.getElementById('config-draft-state'),
+    configDraftHint: doc.getElementById('config-draft-hint'),
+    configActionMessage: doc.getElementById('config-action-message'),
+    configRefreshHint: doc.getElementById('config-refresh-hint'),
     errorBanner: doc.getElementById('error-banner'),
     heroCard: doc.getElementById('hero-card'),
     statusDot: doc.getElementById('status-dot'),
@@ -506,6 +541,17 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
 
   const state = {
     status: null,
+    configBaseline: null,
+    configDraft: null,
+    baseConfigRevision: '',
+    draftVersion: 0,
+    policyCommitSeq: 0,
+    applyingConfig: false,
+    refreshingConfig: false,
+    configRefreshArmed: false,
+    configConflict: false,
+    configNotice: '',
+    configNoticeTone: 'neutral',
     appsData: null,
     appLabels: new Map(),
     appMeta: new Map(),
@@ -524,7 +570,6 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     appsLoading: false,
     activeTab: 'panel-apps',
     clearArmed: false,
-    resetArmed: false,
     lastSyncSec: 0,
     themePref: 'auto',
     mediaLiveChanged: false,
@@ -536,7 +581,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
   };
 
   let clearArmTimer = null;
-  let resetArmTimer = null;
+  let configRefreshArmTimer = null;
   let toastTimer = null;
   let pollTimer = null;
   let appSearchTimer = null;
@@ -709,13 +754,183 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     els.errorBanner.hidden = false;
   }
 
+  function draftInfo() {
+    return inspectConfigDraft(state.configDraft, state.configBaseline);
+  }
+
+  function setConfigNotice(message = '', tone = 'neutral') {
+    state.configNotice = message;
+    state.configNoticeTone = tone;
+    renderConfigActions();
+  }
+
+  function renderConfigActions() {
+    const info = draftInfo();
+    if (els.configDraftState) {
+      els.configDraftState.textContent = state.applyingConfig ? '正在保存配置…'
+        : !state.configBaseline ? '正在读取配置…'
+          : state.configConflict ? '设备配置已变化，请刷新'
+            : info.dirtyCount > 0 ? `${info.dirtyCount} 项未应用更改`
+              : state.status?.configRevision !== state.baseConfigRevision ? '设备配置已变化，可刷新同步' : '配置与设备一致';
+    }
+    if (els.configDraftHint) {
+      els.configDraftHint.textContent = info.error || '六项策略先暂存，应用后保存；名单操作仍即时生效。关闭页面会丢失未应用更改。';
+      els.configDraftHint.dataset.tone = info.error ? 'bad' : 'neutral';
+    }
+    if (els.applyConfigBtn) {
+      els.applyConfigBtn.disabled = !state.configBaseline || !info.config || info.dirtyCount === 0
+        || state.applyingConfig || state.refreshingConfig || state.busy || state.configConflict;
+      els.applyConfigBtn.textContent = state.applyingConfig ? '保存中…' : '应用更改';
+    }
+    if (els.refreshConfigBtn) {
+      els.refreshConfigBtn.disabled = isUiLocked();
+      els.refreshConfigBtn.textContent = state.configRefreshArmed ? '确认刷新' : '刷新';
+    }
+    if (els.cancelConfigRefreshBtn) {
+      els.cancelConfigRefreshBtn.hidden = !state.configRefreshArmed;
+      els.cancelConfigRefreshBtn.disabled = state.refreshingConfig;
+    }
+    if (els.configRefreshHint) els.configRefreshHint.hidden = !state.configRefreshArmed;
+    if (els.configActionMessage) {
+      els.configActionMessage.textContent = state.configNotice;
+      els.configActionMessage.hidden = !state.configNotice;
+      els.configActionMessage.dataset.tone = state.configNoticeTone;
+    }
+    const refreshLabel = state.configRefreshArmed ? '确认刷新并放弃未应用更改' : '刷新设备状态与配置';
+    els.refreshBtn.setAttribute('aria-label', refreshLabel);
+    els.refreshBtn.setAttribute('title', refreshLabel);
+  }
+
+  function resetConfigRefreshArm() {
+    state.configRefreshArmed = false;
+    clearTimeout(configRefreshArmTimer);
+    configRefreshArmTimer = null;
+    renderConfigActions();
+  }
+
+  function updateConfigDraft(key, value) {
+    if (!state.configDraft || state.applyingConfig || !CONFIG_KEYS.includes(key)) return;
+    if (state.configDraft[key] === value) return;
+    state.configDraft = { ...state.configDraft, [key]: value };
+    state.draftVersion += 1;
+    resetConfigRefreshArm();
+    if (!state.configConflict) setConfigNotice('');
+    if (state.status) renderPolicy(state.status);
+    updateControlsAvailability();
+  }
+
+  function acceptStatus(data, { replaceDraft = false, draftVersion, commitSeq } = {}) {
+    let incoming = { ...data, ...validateConfigSnapshot(data) };
+    // A status read started before a confirmed save must not undo its snapshot.
+    if (commitSeq !== state.policyCommitSeq && state.status) {
+      incoming = { ...incoming, config: state.status.config, configRevision: state.status.configRevision };
+    }
+    const canReplace = replaceDraft && draftVersion === state.draftVersion;
+    const clean = draftInfo().dirtyCount === 0;
+    if (!state.configBaseline || canReplace
+        || (clean && !state.applyingConfig && !state.configConflict)) {
+      state.configBaseline = { ...incoming.config };
+      state.configDraft = makeConfigDraft(incoming.config);
+      state.baseConfigRevision = incoming.configRevision;
+      if (canReplace) state.configConflict = false;
+    }
+    state.status = incoming;
+    return incoming;
+  }
+
+  async function requestConfigRefresh() {
+    if (destroyed || isUiLocked()) return;
+    if (draftInfo().dirtyCount > 0 && !state.configRefreshArmed) {
+      state.configRefreshArmed = true;
+      clearTimeout(configRefreshArmTimer);
+      configRefreshArmTimer = setTimeout(resetConfigRefreshArm, options.refreshConfirmMs || 5000);
+      renderConfigActions();
+      return;
+    }
+    const version = state.draftVersion;
+    resetConfigRefreshArm();
+    state.refreshingConfig = true;
+    updateControlsAvailability();
+    let refreshed = false;
+    try {
+      refreshed = await syncStatus({ replaceDraft: true, draftVersion: version, throwOnError: true });
+      if (refreshed) {
+        setConfigNotice(version === state.draftVersion
+          ? '已从设备重新读取配置' : '设备状态已刷新，刷新期间的新编辑已保留', 'ok');
+      }
+    } catch (error) {
+      setConfigNotice(`刷新失败，未应用更改已保留：${error?.message || '读取模块状态失败'}`, 'bad');
+    } finally {
+      state.refreshingConfig = false;
+      updateControlsAvailability();
+    }
+    if (refreshed && !destroyed) void loadAppsList({ silent: true, refreshMeta: true });
+  }
+
+  async function applyConfigDraft() {
+    const info = draftInfo();
+    if (destroyed || state.applyingConfig || state.refreshingConfig || state.busy
+        || state.configConflict || !info.config || info.dirtyCount === 0) return;
+    const desired = { ...info.config };
+    const revision = state.baseConfigRevision;
+    const previous = state.configBaseline;
+    resetConfigRefreshArm();
+    state.applyingConfig = true;
+    setConfigNotice('正在保存配置…');
+    updateControlsAvailability();
+    let saved = false;
+    try {
+      const result = await apiCall('apply-config', revision, desired);
+      if (destroyed) return;
+      const snapshot = validateConfigSnapshot(result);
+      if (result.ok !== true || typeof result.changed !== 'boolean') throw new Error('模块未确认配置保存成功');
+      state.policyCommitSeq += 1;
+      state.configBaseline = { ...snapshot.config };
+      state.configDraft = makeConfigDraft(snapshot.config);
+      state.baseConfigRevision = snapshot.configRevision;
+      state.configConflict = false;
+      state.status = { ...state.status, ...snapshot };
+      if (!previous.allowSystemApps && snapshot.config.allowSystemApps && !state.showSystemApps) {
+        state.showSystemApps = true;
+        saveShowSystemPref(true);
+        syncToolbarOptionsUi();
+      }
+      saved = true;
+      setConfigNotice(result.changed ? '配置已保存' : '配置已与设备一致', 'ok');
+      renderAll(state.status);
+    } catch (error) {
+      if (destroyed) return;
+      const message = error?.message || '操作失败';
+      if (error?.code === 'CONFIG_CONFLICT') {
+        state.configConflict = true;
+        setConfigNotice(`设备配置已变化，草稿已保留。请点击刷新确认最新配置：${message}`, 'bad');
+      } else if (error?.code === 'LOCK_BUSY') {
+        setConfigNotice('模块正在处理其他操作，更改已保留。请稍后重新应用。', 'bad');
+      } else {
+        setConfigNotice(`未确认配置保存成功，草稿已保留：${message}`, 'bad');
+      }
+    } finally {
+      state.applyingConfig = false;
+      updateControlsAvailability();
+    }
+    // Saving is complete before optional reads start. A later read failure
+    // cannot change a confirmed save into a failed write or lock draft editing.
+    if (saved && !destroyed) {
+      void syncStatus({ silent: true });
+      if (previous.mode !== desired.mode || previous.allowSystemApps !== desired.allowSystemApps) {
+        void loadAppsList({ silent: true });
+      }
+    }
+  }
+
   function isUiLocked() {
-    return state.busy || state.syncInFlight || state.appsLoading;
+    return state.busy || state.applyingConfig || state.refreshingConfig || state.syncInFlight || state.appsLoading;
   }
 
   function updateControlsAvailability() {
     const ready = Boolean(state.status);
     const locked = isUiLocked();
+    const configLocked = !ready || state.applyingConfig;
     const running = Boolean(state.status?.daemon?.running);
     const disabled = Boolean(state.status?.daemon?.disabled);
 
@@ -729,20 +944,20 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     els.manualPkgInput.disabled = !ready || locked;
     els.manualPkgAdd.disabled = !ready || locked;
     els.clearLogsBtn.disabled = !ready || locked;
-    if (els.quickDelayInput) els.quickDelayInput.disabled = !ready || locked;
-    if (els.quickSaveDelay) els.quickSaveDelay.disabled = !ready || locked;
+    if (els.quickDelayInput) els.quickDelayInput.disabled = configLocked;
+    if (els.quickSaveDelay) els.quickSaveDelay.disabled = configLocked;
     if (els.toggleShowSystem) els.toggleShowSystem.disabled = !ready || locked;
     if (els.btnAppsMenu) els.btnAppsMenu.disabled = !ready || locked;
     if (els.menuShowSystem) els.menuShowSystem.disabled = !ready || locked;
     if (els.menuReverseOrder) els.menuReverseOrder.disabled = !ready || locked;
-    els.delayInput.disabled = !ready || locked;
-    els.saveDelayBtn.disabled = !ready || locked;
-    for (const c of els.delayPresetBtns) c.disabled = !ready || locked;
-    for (const b of els.modeSegBtns) b.disabled = !ready || locked;
-    for (const c of els.logLevelChips) c.disabled = !ready || locked;
-    for (const [btn] of els.configSwitchEntries) btn.disabled = !ready || locked;
+    els.delayInput.disabled = configLocked;
+    if (els.saveDelayBtn) els.saveDelayBtn.disabled = configLocked;
+    for (const c of els.delayPresetBtns) c.disabled = configLocked;
+    for (const b of els.modeSegBtns) b.disabled = configLocked;
+    for (const c of els.logLevelChips) c.disabled = configLocked;
+    for (const [btn] of els.configSwitchEntries) btn.disabled = configLocked;
     els.btnRestartDaemon.disabled = !ready || locked || disabled;
-    els.btnResetConfig.disabled = !ready || locked;
+    els.btnResetConfig.disabled = configLocked;
 
     const loadMoreBtn = els.appsPagination?.querySelector?.('#apps-load-more') || doc.getElementById('apps-load-more');
     if (loadMoreBtn) loadMoreBtn.disabled = locked;
@@ -750,6 +965,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     for (const sw of els.appsList.querySelectorAll('.switch')) {
       sw.disabled = locked || sw.dataset.lockedDisabled === '1';
     }
+    renderConfigActions();
   }
 
   function switchTab(panelId) {
@@ -833,26 +1049,26 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
   }
 
   function renderPolicy(data) {
-    const { daemon, config } = data;
+    const { daemon } = data;
+    const config = state.configDraft || makeConfigDraft(data.config);
     if (els.quickConfigSummary) {
       const modeText = config.mode === 'whitelist' ? '白名单' : '黑名单';
       const audioText = config.skipActiveAudio ? '音频豁免' : '不跳过音频';
       const sysText = config.allowSystemApps ? ' · 允许强停系统' : '';
-      els.quickConfigSummary.textContent = `${modeText} · ${config.delayMs}ms · ${audioText}${sysText}`;
+      const draftMark = draftInfo().dirtyCount > 0 ? ' · 未应用' : '';
+      els.quickConfigSummary.textContent = `${modeText} · ${config.delayMs || '—'}ms · ${audioText}${sysText}${draftMark}`;
     }
     for (const b of els.modeSegBtns) {
       const active = b.dataset.modeOption === config.mode;
       b.classList.toggle('is-active', active);
       b.setAttribute('aria-pressed', active ? 'true' : 'false');
     }
-    if (doc.activeElement !== els.delayInput) {
-      els.delayInput.value = String(config.delayMs);
-    }
-    if (els.quickDelayInput && doc.activeElement !== els.quickDelayInput) {
-      els.quickDelayInput.value = String(config.delayMs);
+    if (els.delayInput.value !== config.delayMs) els.delayInput.value = config.delayMs;
+    if (els.quickDelayInput && els.quickDelayInput.value !== config.delayMs) {
+      els.quickDelayInput.value = config.delayMs;
     }
     for (const c of els.delayPresetBtns) {
-      const active = Number(c.dataset.delay) === config.delayMs;
+      const active = c.dataset.delay === config.delayMs;
       c.classList.toggle('is-active', active);
       c.setAttribute('aria-pressed', active ? 'true' : 'false');
     }
@@ -1165,6 +1381,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     renderPolicy(data);
     renderApps();
     renderHistoryAndLogs(data);
+    renderConfigActions();
   }
 
   function startLabelEnrichment(appsList) {
@@ -1227,9 +1444,10 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     }
   }
 
-  async function syncStatus({ silent = false, withApps = false, refreshMeta = false, throwOnError = false } = {}) {
+  async function syncStatus({ silent = false, withApps = false, refreshMeta = false, throwOnError = false, replaceDraft = false, draftVersion } = {}) {
     if (destroyed || state.syncInFlight) return false;
-    if (silent && (state.busy || state.appsLoading)) return false;
+    if (silent && (state.busy || state.applyingConfig || state.refreshingConfig || state.appsLoading)) return false;
+    const commitSeq = state.policyCommitSeq;
     state.syncInFlight = true;
     if (!silent) state.syncing = true;
     updateControlsAvailability();
@@ -1237,10 +1455,10 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     try {
       const data = await apiCall('status');
       if (destroyed) return false;
-      state.status = data;
+      const accepted = acceptStatus(data, { replaceDraft, draftVersion, commitSeq });
       state.lastSyncSec = nowFn();
       setError('');
-      renderAll(data);
+      renderAll(accepted);
       syncOk = true;
     } catch (err) {
       if (destroyed) return false;
@@ -1299,13 +1517,6 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     if (els.clearHint) els.clearHint.hidden = true;
   }
 
-  function resetConfigArm() {
-    state.resetArmed = false;
-    clearTimeout(resetArmTimer);
-    els.btnResetConfig.textContent = '恢复默认策略';
-    els.resetHint.hidden = true;
-  }
-
   // Event wiring
   if (els.themeBtn) {
     els.themeBtn.addEventListener('click', () => {
@@ -1325,7 +1536,10 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     });
   }
 
-  els.refreshBtn.addEventListener('click', () => syncStatus({ withApps: true, refreshMeta: true }));
+  els.refreshBtn.addEventListener('click', requestConfigRefresh);
+  els.refreshConfigBtn?.addEventListener('click', requestConfigRefresh);
+  els.cancelConfigRefreshBtn?.addEventListener('click', resetConfigRefreshArm);
+  els.applyConfigBtn?.addEventListener('click', applyConfigDraft);
   els.reloadAppsBtn.addEventListener('click', () => {
     setMenuOpen(false);
     loadAppsList({ silent: false, refreshMeta: true });
@@ -1485,77 +1699,52 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     runAction(() => apiCall(cmd, listKey, pkg), `已更新 ${pkg}`, true);
   });
 
-  for (const b of els.modeSegBtns) {
-    b.addEventListener('click', () => {
-      const mode = b.dataset.modeOption;
-      if (!mode || state.status?.config?.mode === mode || isUiLocked()) return;
-      state.appsPageLimit = PAGE_SIZE;
-      runAction(() => apiCall('set-config', 'MODE', mode), `已切换为${mode === 'whitelist' ? '白名单' : '黑名单'}模式`, true);
+  for (const button of els.modeSegBtns) {
+    button.addEventListener('click', () => {
+      const mode = button.dataset.modeOption;
+      if (mode === 'whitelist' || mode === 'blacklist') updateConfigDraft('mode', mode);
     });
   }
 
-  async function submitDelayForm(inputEl) {
-    if (!state.status || isUiLocked() || !inputEl) return;
-    const ms = Number(inputEl.value);
-    if (!Number.isInteger(ms) || ms < 100 || ms > 30000) {
-      showToast('请输入 100–30000 之间的整数毫秒值', 'error');
-      return;
-    }
-    els.delayInput.value = String(ms);
-    if (els.quickDelayInput) els.quickDelayInput.value = String(ms);
-    await runAction(() => apiCall('set-config', 'DELAY_MS', String(ms)), `防抖延迟已设为 ${ms}ms`);
+  function stageDelay(input) {
+    if (!input) return;
+    updateConfigDraft('delayMs', input.value);
   }
-
-  els.delayForm.addEventListener('submit', async ev => {
-    ev.preventDefault();
-    await submitDelayForm(els.delayInput);
+  for (const input of [els.delayInput, els.quickDelayInput]) {
+    input?.addEventListener('input', () => stageDelay(input));
+    input?.addEventListener('change', () => stageDelay(input));
+  }
+  els.delayForm.addEventListener('submit', event => {
+    event.preventDefault();
+    stageDelay(els.delayInput);
+    const info = draftInfo();
+    if (info.error) setConfigNotice(info.error, 'bad');
   });
-  if (els.quickDelayForm && els.quickDelayInput) {
-    els.quickDelayForm.addEventListener('submit', async ev => {
-      ev.preventDefault();
-      await submitDelayForm(els.quickDelayInput);
-    });
+  els.quickDelayForm?.addEventListener('submit', event => {
+    event.preventDefault();
+    stageDelay(els.quickDelayInput);
+    const info = draftInfo();
+    if (info.error) setConfigNotice(info.error, 'bad');
+  });
+  for (const button of els.delayPresetBtns) {
+    button.addEventListener('click', () => updateConfigDraft('delayMs', button.dataset.delay));
   }
 
-  for (const c of els.delayPresetBtns) {
-    c.addEventListener('click', () => {
-      if (!state.status || isUiLocked()) return;
-      const ms = Number(c.dataset.delay);
-      els.delayInput.value = String(ms);
-      if (els.quickDelayInput) els.quickDelayInput.value = String(ms);
-      runAction(() => apiCall('set-config', 'DELAY_MS', String(ms)), `防抖延迟已设为 ${ms}ms`);
-    });
-  }
-
-  const configSwitchLabels = {
-    SKIP_ACTIVE_AUDIO: '音频保护',
-    ALLOW_SYSTEM_APPS: '系统应用强停',
-    PURGE_ON_UNINSTALL: '卸载清理',
+  const draftConfigKeys = {
+    SKIP_ACTIVE_AUDIO: 'skipActiveAudio',
+    ALLOW_SYSTEM_APPS: 'allowSystemApps',
+    PURGE_ON_UNINSTALL: 'purgeOnUninstall',
   };
-  for (const [btn, key] of els.configSwitchEntries) {
-    btn.addEventListener('click', async () => {
-      if (!state.status || isUiLocked()) return;
-      const current = btn.getAttribute('aria-checked') === 'true';
-      const next = current ? 'false' : 'true';
-      const label = configSwitchLabels[key] || key;
-      const autoRevealed = key === 'ALLOW_SYSTEM_APPS' && next === 'true' && !state.showSystemApps;
-      const toastMsg = autoRevealed
-        ? '系统应用强停已开启，已展开系统应用列表'
-        : `${label}已${next === 'true' ? '开启' : '关闭'}`;
-      if (autoRevealed) {
-        state.showSystemApps = true;
-        saveShowSystemPref(true);
-        syncToolbarOptionsUi();
-      }
-      await runAction(() => apiCall('set-config', key, next), toastMsg, key === 'ALLOW_SYSTEM_APPS');
+  for (const [button, key] of els.configSwitchEntries) {
+    button.addEventListener('click', () => {
+      const field = draftConfigKeys[key];
+      if (field && state.configDraft) updateConfigDraft(field, !state.configDraft[field]);
     });
   }
-
-  for (const c of els.logLevelChips) {
-    c.addEventListener('click', () => {
-      if (!state.status || isUiLocked()) return;
-      const lvl = c.dataset.logLevel;
-      if (lvl) runAction(() => apiCall('set-config', 'LOG_LEVEL', lvl), `日志级别已设为 ${lvl}`);
+  for (const button of els.logLevelChips) {
+    button.addEventListener('click', () => {
+      const level = button.dataset.logLevel;
+      if (['warn', 'info', 'debug'].includes(level)) updateConfigDraft('logLevel', level);
     });
   }
 
@@ -1598,17 +1787,14 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     resetClearArm();
   });
 
-  els.btnResetConfig.addEventListener('click', async () => {
-    if (!state.status || isUiLocked()) return;
-    if (!state.resetArmed) {
-      state.resetArmed = true;
-      els.btnResetConfig.textContent = '确认重置';
-      els.resetHint.hidden = false;
-      resetArmTimer = setTimeout(resetConfigArm, 5000);
-      return;
-    }
-    await runAction(() => apiCall('reset-config'), '已恢复默认策略', true);
-    resetConfigArm();
+  els.btnResetConfig.addEventListener('click', () => {
+    if (!state.configDraft || state.applyingConfig) return;
+    state.configDraft = makeConfigDraft(DEFAULT_CONFIG);
+    state.draftVersion += 1;
+    resetConfigRefreshArm();
+    if (!state.configConflict) setConfigNotice('默认策略已暂存，点击“应用更改”后保存');
+    if (state.status) renderPolicy(state.status);
+    updateControlsAvailability();
   });
 
   for (let idx = 0; idx < els.tabBtns.length; idx += 1) {
@@ -1703,7 +1889,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
       destroyed = true;
       stopPolling();
       clearTimeout(clearArmTimer);
-      clearTimeout(resetArmTimer);
+      clearTimeout(configRefreshArmTimer);
       clearTimeout(toastTimer);
       clearTimeout(appSearchTimer);
       clearTimeout(logSearchTimer);

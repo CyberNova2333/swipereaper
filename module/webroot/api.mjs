@@ -58,10 +58,69 @@ export function isCoreProtectedPackage(pkg) {
   return CORE_PROTECTED_PREFIXES.some(prefix => pkg.startsWith(prefix));
 }
 
+export const CONFIG_KEYS = Object.freeze([
+  'mode', 'delayMs', 'skipActiveAudio', 'allowSystemApps', 'purgeOnUninstall', 'logLevel',
+]);
+
+export function validateConfig(config) {
+  if (!config || typeof config !== 'object' || Array.isArray(config)
+      || Object.keys(config).length !== CONFIG_KEYS.length
+      || !CONFIG_KEYS.every(key => Object.prototype.hasOwnProperty.call(config, key))) {
+    throw new Error('配置格式不正确，请检查六项策略设置');
+  }
+  // Snapshot each input once before validation; later serialization uses only
+  // these checked primitive values, never caller-provided getters/coercion.
+  const values = Object.fromEntries(CONFIG_KEYS.map(key => [key, config[key]]));
+  if (!['whitelist', 'blacklist'].includes(values.mode)
+      || !Number.isInteger(values.delayMs) || values.delayMs < 100 || values.delayMs > 30000
+      || typeof values.skipActiveAudio !== 'boolean'
+      || typeof values.allowSystemApps !== 'boolean'
+      || typeof values.purgeOnUninstall !== 'boolean'
+      || !['warn', 'info', 'debug'].includes(values.logLevel)) {
+    throw new Error('配置格式不正确，请检查六项策略设置');
+  }
+  return values;
+}
+
+export function getConfigRevision(config) {
+  const c = validateConfig(config);
+  return `v1:${c.mode}:${c.delayMs}:${c.skipActiveAudio}:${c.allowSystemApps}:${c.purgeOnUninstall}:${c.logLevel}`;
+}
+
+function validateConfigRevision(revision) {
+  if (typeof revision !== 'string') throw new Error('配置版本格式不正确');
+  const parts = revision.split(':');
+  if (parts.length !== 7 || parts[0] !== 'v1'
+      || !/^[1-9]\d{2,4}$/.test(parts[2])
+      || !parts.slice(3, 6).every(value => value === 'true' || value === 'false')) {
+    throw new Error('配置版本格式不正确');
+  }
+  const config = {
+    mode: parts[1], delayMs: Number(parts[2]), skipActiveAudio: parts[3] === 'true',
+    allowSystemApps: parts[4] === 'true', purgeOnUninstall: parts[5] === 'true', logLevel: parts[6],
+  };
+  if (getConfigRevision(config) !== revision) throw new Error('配置版本格式不正确');
+  return revision;
+}
+
+export function validateConfigSnapshot(data) {
+  const config = validateConfig(data?.config);
+  if (typeof data.configRevision !== 'string' || data.configRevision !== getConfigRevision(config)) {
+    throw new Error('配置快照与版本不一致，请刷新后重试');
+  }
+  return { config, configRevision: data.configRevision };
+}
+
 // Strict command allowlist: no free-form arguments reach the root shell bridge.
 export function buildCommand(command, args = []) {
   if (typeof command !== 'string' || !Array.isArray(args)) {
     throw new Error('无效的操作或参数');
+  }
+  if (command === 'apply-config' && args.length === 2) {
+    const revision = validateConfigRevision(args[0]);
+    const config = validateConfig(args[1]);
+    // Fixed, strictly typed tokens only: no JSON or free-form shell argument.
+    return `${CONTROL} apply-config ${revision} ${CONFIG_KEYS.map(key => String(config[key])).join(' ')}`;
   }
   if (VALID_SIMPLE_CMDS.has(command) && args.length === 0) {
     return `${CONTROL} ${command}`;
@@ -132,6 +191,7 @@ export function validateStatus(data) {
   ) {
     throw new Error('模块状态格式不正确，请确认模块安装完整');
   }
+  validateConfigSnapshot(data);
   return data;
 }
 
@@ -297,10 +357,20 @@ export function createApiClient(
       throw new Error(`无法解析模块响应（退出码 ${errno}${detail}）`);
     }
     if (errno !== 0 || data.ok === false) {
-      throw new Error(data.error || data.message || stderr || `执行失败（退出码 ${errno}）`);
+      const error = new Error(data.error || data.message || stderr || `执行失败（退出码 ${errno}）`);
+      if (typeof data.code === 'string' && data.code.length <= 64) error.code = data.code;
+      // Preserve a conflict snapshot only when its six values and revision agree.
+      if (data.config !== undefined || data.configRevision !== undefined) {
+        try { Object.assign(error, validateConfigSnapshot(data)); } catch { /* Keep the original error. */ }
+      }
+      throw error;
     }
     if (command === 'status') return validateStatus(data);
     if (command === 'apps') return validateApps(data);
+    if (command === 'apply-config') {
+      if (data.ok !== true || typeof data.changed !== 'boolean') throw new Error('模块未确认配置保存成功');
+      return { ...data, ...validateConfigSnapshot(data) };
+    }
     if (data.ok !== true) throw new Error('模块未确认操作成功');
     return data;
   }
@@ -334,9 +404,12 @@ export function createApiClient(
       timer = setTimeout(() => {
         timedOut = true;
         const message = started
-          ? 'Root 指令响应超时，后台执行尚未确认结束；请稍候后重新打开 WebUI 同步状态'
-          : 'Root 指令等待超时，前一条后台指令尚未确认结束，本次操作未执行；请稍候后重新打开 WebUI 同步状态';
-        reject(new Error(message));
+          ? 'Root 指令响应超时，后台执行尚未确认结束；请稍候，本页未应用的配置会保留'
+          : 'Root 指令等待超时，前一条后台指令尚未确认结束，本次操作未执行；请稍候，本页未应用的配置会保留';
+        const error = new Error(message);
+        error.code = started ? 'COMMAND_TIMEOUT' : 'QUEUE_TIMEOUT';
+        error.mayHaveRun = started;
+        reject(error);
       }, timeoutMs);
     });
 

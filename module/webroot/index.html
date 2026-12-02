@@ -47,6 +47,20 @@
     <main class="content">
       <div id="error-banner" class="banner" data-tone="bad" role="alert" hidden></div>
 
+      <section id="config-actions" class="card config-actions" aria-label="策略配置更改">
+        <div class="config-actions-copy">
+          <strong id="config-draft-state" role="status" aria-live="polite">正在读取配置…</strong>
+          <p id="config-draft-hint" class="field-hint">六项策略先暂存，应用后保存；名单操作仍即时生效。关闭页面会丢失未应用更改。</p>
+        </div>
+        <div class="config-actions-buttons">
+          <button id="apply-config" class="btn btn-primary" type="button" disabled>应用更改</button>
+          <button id="refresh-config" class="btn btn-outline" type="button">刷新</button>
+          <button id="cancel-config-refresh" class="btn btn-tonal" type="button" hidden>保留更改</button>
+        </div>
+        <p id="config-refresh-hint" class="config-action-note" role="status" aria-live="polite" hidden>刷新将放弃未应用更改。请再次点击“确认刷新”，或选择“保留更改”；读取成功后才会替换草稿。</p>
+        <p id="config-action-message" class="config-action-note" role="status" aria-live="polite" hidden></p>
+      </section>
+
       <section id="panel-apps" class="panel tab-panel" role="tabpanel" aria-labelledby="tab-apps">
         <div id="hero-card" class="hero-card home-card" data-tone="muted" aria-label="守护状态总览">
           <div class="hero-mark" aria-hidden="true">
@@ -119,7 +133,6 @@
               </div>
               <form id="quick-delay-form" class="interval-input-row">
                 <input id="quick-delay-input" class="num-input num-input-sm mono" name="quick-delay" type="number" inputmode="numeric" min="100" max="30000" step="1" placeholder="800" aria-label="快捷防抖延迟毫秒数" required disabled>
-                <button id="quick-save-delay" class="btn btn-tonal btn-sm" type="submit" disabled>应用延迟</button>
               </form>
             </div>
 
@@ -291,7 +304,7 @@
           <div class="section-head">
             <div>
               <h2>工作模式</h2>
-              <p class="section-desc">修改即时热重载生效，无需重启设备。</p>
+              <p class="section-desc">修改先暂存于本页，点击“应用更改”后保存，无需重启设备。</p>
             </div>
           </div>
           <div class="mode-seg" role="group" aria-label="工作模式选择">
@@ -318,7 +331,6 @@
             </div>
             <div class="interval-input-row">
               <input id="delay-input" class="num-input mono" name="delay" type="number" inputmode="numeric" min="100" max="30000" step="1" placeholder="800" required disabled>
-              <button id="save-delay" class="btn btn-primary" type="submit" disabled>应用延迟</button>
             </div>
           </form>
         </div>
@@ -400,14 +412,14 @@
           <div class="section-head">
             <div>
               <h2>守护控制与恢复</h2>
-              <p class="section-desc">重启原生守护进程或将策略配置恢复至默认推荐值（不清空你的白名单/黑名单）。</p>
+              <p class="section-desc">重启原生守护进程，或将默认推荐策略填入草稿。填入默认值不会清空名单，应用后才保存。</p>
             </div>
           </div>
           <div class="recovery-actions-row">
             <button id="btn-restart-daemon" class="btn btn-tonal" type="button" disabled>重启守护进程</button>
-            <button id="btn-reset-config" class="btn btn-danger-outline" type="button" disabled>恢复默认策略</button>
+            <button id="btn-reset-config" class="btn btn-outline" type="button" disabled>填入默认策略</button>
           </div>
-          <span id="reset-hint" class="recover-hint" role="status" aria-live="polite" hidden>请再次点击“恢复默认策略”以确认重置</span>
+          <span id="reset-hint" class="recover-hint" role="status" aria-live="polite" hidden>默认值只填入草稿，点击“应用更改”后保存</span>
         </div>
 
         <footer class="foot">

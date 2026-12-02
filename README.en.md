@@ -57,7 +57,9 @@ flowchart TD
 ## WebUI Console
 
 Bundled Material Design 3 + KernelSU Monet WebUI (`module/webroot/`) works across KernelSU, KSU Next, APatch, and MMRL:
+
 - **Direct Quick-Config & APP Card Range Picker**: Adjust `MODE` (`whitelist` / `blacklist`), `DELAY_MS`, audio protection, and `ALLOW_SYSTEM_APPS` directly above the app picker (synced with the Policy tab); browse segmented MD3 APP cards with app icons (`ksu://icon/` + tonal monogram fallback), compact version/UID/status tags, default-hidden system apps with one-tap Show/Hide toggle, an overflow menu for sorting/reversing/manual package entry, and progressive `+200` pagination.
+- **Staged Policy & Apply**: Mode, delay, audio protection, system-app policy, uninstall cleanup, and log level share one page-local draft. Editing responds immediately; Apply saves all six values in one validated transaction and requests hot reload. Background refreshes and failed saves retain edits. Discarding a draft through explicit Refresh requires confirmation and a successful read. Closing the page discards unapplied edits; app-list and runtime controls keep their explicit immediate actions.
 
 ---
 

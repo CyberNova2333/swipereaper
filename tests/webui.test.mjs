@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildCommand,
+  getConfigRevision,
+  validateConfigSnapshot,
   createApiClient,
   enrichAppLabels,
   enrichAppMeta,
@@ -24,7 +26,7 @@ import {
 } from '../module/webroot/app.mjs';
 
 function makeValidStatus(overrides = {}) {
-  return {
+  const data = {
     ok: true,
     daemon: {
       running: true,
@@ -71,6 +73,21 @@ function makeValidStatus(overrides = {}) {
     ],
     ...overrides,
   };
+  data.config = {
+    mode: 'whitelist', delayMs: 800, skipActiveAudio: true,
+    allowSystemApps: false, purgeOnUninstall: false, logLevel: 'info',
+    ...overrides.config,
+  };
+  data.configRevision = overrides.configRevision ?? getConfigRevision(data.config);
+  return data;
+}
+
+function saveMockConfig(status, config) {
+  const configRevision = getConfigRevision(config);
+  const changed = configRevision !== status.configRevision;
+  status.config = structuredClone(config);
+  status.configRevision = configRevision;
+  return { ok: true, changed, configRevision, config: structuredClone(config) };
 }
 
 function makeValidApps() {
@@ -251,8 +268,8 @@ test('a bridge that never settles keeps FIFO closed and explains recovery withou
   ]);
   assert.equal(results[0].status, 'rejected');
   assert.equal(results[1].status, 'rejected');
-  assert.match(results[0].reason.message, /响应超时.*后台执行尚未确认结束.*重新打开 WebUI/);
-  assert.match(results[1].reason.message, /等待超时.*本次操作未执行.*重新打开 WebUI/);
+  assert.match(results[0].reason.message, /响应超时.*后台执行尚未确认结束.*本页未应用的配置会保留/);
+  assert.match(results[1].reason.message, /等待超时.*本次操作未执行.*本页未应用的配置会保留/);
   for (const result of results) {
     assert.doesNotMatch(result.reason.message, /点击刷新重试/);
   }
@@ -545,6 +562,13 @@ function createFakeDoc() {
     themeBtn.appendChild(svg);
   }
   reg('button', 'refresh');
+  reg('button', 'apply-config');
+  reg('button', 'refresh-config');
+  reg('button', 'cancel-config-refresh');
+  reg('strong', 'config-draft-state');
+  reg('p', 'config-draft-hint');
+  reg('p', 'config-action-message');
+  reg('p', 'config-refresh-hint');
   reg('div', 'error-banner');
   reg('div', 'hero-card');
   reg('span', 'status-dot');
@@ -569,7 +593,6 @@ function createFakeDoc() {
   qModeB.dataset.modeOption = 'blacklist';
   reg('form', 'quick-delay-form');
   reg('input', 'quick-delay-input');
-  reg('button', 'quick-save-delay');
   const qAudio = reg('button', 'quick-switch-skip-audio', 'switch config-switch');
   qAudio.dataset.configKey = 'SKIP_ACTIVE_AUDIO';
   const qSys = reg('button', 'quick-switch-allow-system', 'switch config-switch');
@@ -651,7 +674,6 @@ function createFakeDoc() {
   }
   reg('form', 'delay-form');
   reg('input', 'delay-input');
-  reg('button', 'save-delay');
   for (const d of ['300', '500', '800', '1500', '3000']) {
     const c = reg('button', '', 'chip-btn');
     c.dataset.delay = d;
@@ -708,7 +730,7 @@ function createFakeDoc() {
   };
 }
 
-test('mountApp end-to-end renders status/apps and handles pause, list toggle, and reset confirmation', async () => {
+test('mountApp end-to-end renders status/apps and handles pause, list toggle, and default staging', async () => {
   const doc = createFakeDoc();
   const calls = [];
   const statusData = makeValidStatus();
@@ -737,10 +759,7 @@ test('mountApp end-to-end renders status/apps and handles pause, list toggle, an
       }
       return { ok: true, message: 'updated' };
     }
-    if (cmd === 'set-config' && args[0] === 'DELAY_MS') {
-      statusData.config.delayMs = Number(args[1]);
-      return { ok: true, message: 'updated' };
-    }
+    if (cmd === 'apply-config') return saveMockConfig(statusData, args[1]);
     if (cmd === 'clear-logs') {
       statusData.logs = [];
       statusData.history = [];
@@ -780,9 +799,11 @@ test('mountApp end-to-end renders status/apps and handles pause, list toggle, an
   sysCard.click();
   assert.match(doc.getElementById('toast').textContent, /核心\/桌面\/输入法保护/);
 
-  // Quick-config delay form updates DELAY_MS directly and syncs #panel-policy
+  // Quick-config edits a shared draft; only the common apply button writes.
   doc.getElementById('quick-delay-input').value = '1200';
   doc.getElementById('quick-delay-form').dispatchEvent({ type: 'submit' });
+  assert.equal(statusData.config.delayMs, 800);
+  doc.getElementById('apply-config').click();
   await new Promise(r => setTimeout(r, 20));
   assert.equal(statusData.config.delayMs, 1200);
   assert.equal(doc.getElementById('delay-input').value, '1200');
@@ -798,6 +819,8 @@ test('mountApp end-to-end renders status/apps and handles pause, list toggle, an
   const preset1500 = doc.querySelectorAll('.chip-btn[data-delay="1500"]')[0];
   assert.ok(preset1500);
   preset1500.click();
+  assert.equal(statusData.config.delayMs, 1200);
+  doc.getElementById('apply-config').click();
   await new Promise(r => setTimeout(r, 20));
   assert.equal(statusData.config.delayMs, 1500);
   assert.equal(preset1500.getAttribute('aria-pressed'), 'true');
@@ -822,14 +845,14 @@ test('mountApp end-to-end renders status/apps and handles pause, list toggle, an
   assert.ok(calls.some(c => c[0] === 'clear-logs'));
   assert.equal(doc.getElementById('clear-hint').hidden, true);
 
-  // Two-step reset-config guard
+  // Defaults are also staged; no reset-config command is emitted.
   doc.getElementById('btn-reset-config').click();
-  assert.equal(doc.getElementById('reset-hint').hidden, false);
+  assert.equal(statusData.config.delayMs, 1500);
+  assert.equal(doc.getElementById('delay-input').value, '800');
   assert.ok(!calls.some(c => c[0] === 'reset-config'));
-
-  doc.getElementById('btn-reset-config').click();
+  doc.getElementById('apply-config').click();
   await new Promise(r => setTimeout(r, 20));
-  assert.ok(calls.some(c => c[0] === 'reset-config'));
+  assert.equal(statusData.config.delayMs, 800);
 
   ctrl.destroy();
 });
@@ -919,10 +942,7 @@ test('MODE=whitelist + ALLOW_SYSTEM_APPS=true auto-reveals system apps, routes b
         if (failApps) throw new Error('apps timeout');
         return structuredClone(appsData);
       }
-      if (cmd === 'set-config' && args[0] === 'ALLOW_SYSTEM_APPS') {
-        statusData.config.allowSystemApps = args[1] === 'true';
-        return { ok: true, message: 'updated' };
-      }
+      if (cmd === 'apply-config') return saveMockConfig(statusData, args[1]);
       if (cmd === 'list-toggle' || cmd === 'list-add') {
         const [listName, pkg] = args;
         const listArr = listName === 'whitelist' ? statusData.whitelist : statusData.blacklist;
@@ -957,8 +977,10 @@ test('MODE=whitelist + ALLOW_SYSTEM_APPS=true auto-reveals system apps, routes b
     assert.equal(doc.getElementById('apps-list').querySelectorAll('.switch').length, 200);
     assert.equal(doc.getElementById('apps-scope-bar').hidden, false);
 
-    // Turning ALLOW_SYSTEM_APPS ON from quick-config automatically reveals hidden system apps and syncs Tab 3
+    // Applying ALLOW_SYSTEM_APPS from its shared draft reveals system apps and syncs Tab 3
     doc.getElementById('quick-switch-allow-system').click();
+    assert.equal(statusData.config.allowSystemApps, false);
+    doc.getElementById('apply-config').click();
     await new Promise(r => setTimeout(r, 25));
     assert.equal(statusData.config.allowSystemApps, true);
     assert.equal(doc.getElementById('switch-allow-system').getAttribute('aria-checked'), 'true');
@@ -1021,10 +1043,11 @@ test('MODE=whitelist + ALLOW_SYSTEM_APPS=true auto-reveals system apps, routes b
     assert.ok(calls.some(c => c[0] === 'list-add' && c[1] === 'blacklist' && c[2] === 'com.vendor.extra'));
     assert.equal(doc.getElementById('manual-pkg-input').value, '');
 
-    // Even if apps query fails on reset-config, reconcileAppsWithStatus keeps system switches aligned with status
+    // Even if the apps read fails after applying defaults, cached rows use the saved status
     failApps = true;
     doc.getElementById('btn-reset-config').click();
-    doc.getElementById('btn-reset-config').click();
+    assert.equal(statusData.config.allowSystemApps, true);
+    doc.getElementById('apply-config').click();
     await new Promise(r => setTimeout(r, 25));
     const afterReset = reconcileAppsWithStatus(appsData, statusData);
     const sysAfter = afterReset.find(a => a.pkg === 'com.vendor.sysbloat');
@@ -1237,4 +1260,366 @@ test('explicit refresh updates package metadata while ordinary list edits reuse 
     if (previousKsu === undefined) delete globalThis.ksu;
     else globalThis.ksu = previousKsu;
   }
+});
+
+test('apply-config uses seven canonical arguments and validates successful and conflict snapshots', async () => {
+  const initial = makeValidStatus();
+  const desired = { ...initial.config, mode: 'blacklist', delayMs: 1500, purgeOnUninstall: true };
+  const command = buildCommand('apply-config', [initial.configRevision, desired]);
+  assert.deepEqual(command.split(' ').slice(3), [
+    initial.configRevision, 'blacklist', '1500', 'true', 'false', 'true', 'info',
+  ]);
+  for (const config of [
+    { ...desired, delayMs: '1500' }, { ...desired, delayMs: 99 },
+    { ...desired, delayMs: 30001 }, { ...desired, skipActiveAudio: 'true' },
+    { ...desired, mode: 'blacklist extra' }, { ...desired, logLevel: 'trace' },
+    { ...desired, unexpected: true },
+  ]) assert.throws(() => buildCommand('apply-config', [initial.configRevision, config]));
+  for (const revision of [
+    `${initial.configRevision} extra`, initial.configRevision.replace(':800:', ':0800:'),
+    initial.configRevision.replace(':800:', ':800.0:'), initial.configRevision.replace('v1:', 'v2:'),
+  ]) assert.throws(() => buildCommand('apply-config', [revision, desired]));
+  assert.throws(() => validateStatus({ ...initial, configRevision: undefined }));
+  assert.throws(() => validateConfigSnapshot({ config: desired, configRevision: initial.configRevision }));
+
+  const snapshot = { config: desired, configRevision: getConfigRevision(desired) };
+  let response = { ok: true, changed: true, ...snapshot };
+  const client = createApiClient(async () => ({ errno: response.ok ? 0 : 1, stdout: JSON.stringify(response) }), () => true);
+  assert.deepEqual(await client('apply-config', initial.configRevision, desired), response);
+  response = { ok: false, code: 'CONFIG_CONFLICT', message: '设备配置已变化', ...snapshot };
+  await assert.rejects(() => client('apply-config', initial.configRevision, desired), error => {
+    assert.equal(error.code, 'CONFIG_CONFLICT');
+    assert.deepEqual(error.config, desired);
+    assert.equal(error.configRevision, snapshot.configRevision);
+    return true;
+  });
+  response = { ...response, configRevision: initial.configRevision };
+  await assert.rejects(() => client('apply-config', initial.configRevision, desired), error => {
+    assert.equal(error.code, 'CONFIG_CONFLICT');
+    assert.equal(error.config, undefined);
+    assert.equal(error.configRevision, undefined);
+    return true;
+  });
+  response = { ok: true, changed: true, ...snapshot, configRevision: initial.configRevision };
+  await assert.rejects(() => client('apply-config', initial.configRevision, desired), /不一致/);
+});
+
+function deferred() {
+  let resolve; let reject;
+  const promise = new Promise((ok, fail) => { resolve = ok; reject = fail; });
+  return { promise, resolve, reject };
+}
+
+function setDraftInput(doc, id, value) {
+  const input = doc.getElementById(id);
+  input.value = value;
+  input.dispatchEvent({ type: 'input' });
+}
+
+async function mountDraftFixture(options = {}) {
+  const fixture = {
+    doc: createFakeDoc(), status: makeValidStatus(options.status || {}), apps: makeValidApps(), calls: [],
+    onStatus: null, onApply: null, onApps: null,
+  };
+  const api = async (command, ...args) => {
+    fixture.calls.push([command, ...args]);
+    if (command === 'status') return fixture.onStatus ? fixture.onStatus() : structuredClone(fixture.status);
+    if (command === 'apps') return fixture.onApps ? fixture.onApps() : structuredClone(fixture.apps);
+    if (command === 'apply-config') {
+      return fixture.onApply ? fixture.onApply(...args) : saveMockConfig(fixture.status, args[1]);
+    }
+    throw new Error(`Unexpected command ${command}`);
+  };
+  fixture.ui = mountApp(fixture.doc, api, { autoPollMs: 0, ...options });
+  await waitForUi(() => !fixture.doc.getElementById('refresh').disabled
+    && fixture.doc.getElementById('delay-input').value === String(fixture.status.config.delayMs));
+  return fixture;
+}
+
+function mutations(calls) {
+  return calls.filter(([command]) => command !== 'status' && command !== 'apps');
+}
+
+test('six shared config drafts edit immediately with zero writes and apply once while saved list routing stays unchanged', async () => {
+  const f = await mountDraftFixture();
+  const { doc, ui, status, calls } = f;
+  const gate = deferred();
+  try {
+    const baseline = status.configRevision;
+    const modeButtons = doc.querySelectorAll('.mode-seg-btn[data-mode-option="blacklist"]');
+    modeButtons[0].click();
+    setDraftInput(doc, 'quick-delay-input', '1200');
+    doc.getElementById('quick-switch-skip-audio').click();
+    doc.getElementById('quick-switch-allow-system').click();
+    doc.getElementById('switch-purge-uninstall').click();
+    doc.querySelectorAll('.log-level-chip[data-log-level="debug"]')[0].click();
+    assert.equal(mutations(calls).length, 0);
+    assert.match(doc.getElementById('config-draft-state').textContent, /6 项未应用/);
+    assert.equal(doc.getElementById('delay-input').value, '1200');
+    assert.ok(modeButtons.every(button => button.getAttribute('aria-pressed') === 'true'));
+    assert.equal(doc.getElementById('switch-skip-audio').getAttribute('aria-checked'), 'false');
+    assert.equal(status.config.mode, 'whitelist');
+    assert.match(doc.getElementById('active-mode-foot').textContent, /白名单放行/);
+    assert.equal(doc.querySelectorAll('.switch[data-pkg="com.example.game"]')[0].dataset.listKey, 'whitelist');
+    f.onApply = async (revision, config) => {
+      assert.equal(revision, baseline);
+      await gate.promise;
+      return saveMockConfig(status, config);
+    };
+    doc.getElementById('apply-config').click();
+    doc.getElementById('apply-config').click();
+    assert.equal(mutations(calls).length, 1);
+    assert.equal(doc.getElementById('delay-input').disabled, true);
+    assert.equal(doc.getElementById('quick-switch-skip-audio').disabled, true);
+    assert.equal(doc.getElementById('apply-config').disabled, true);
+    gate.resolve();
+    await waitForUi(() => /配置已保存/.test(doc.getElementById('config-action-message').textContent)
+      && !doc.getElementById('delay-input').disabled);
+    assert.deepEqual(status.config, {
+      mode: 'blacklist', delayMs: 1200, skipActiveAudio: false,
+      allowSystemApps: true, purgeOnUninstall: true, logLevel: 'debug',
+    });
+    assert.equal(mutations(calls).length, 1);
+    assert.equal(doc.getElementById('apply-config').disabled, true);
+    assert.match(doc.getElementById('config-draft-state').textContent, /与设备一致/);
+  } finally { gate.resolve(); ui.destroy(); }
+});
+
+test('rapid draft toggles return to baseline without writes and invalid delay text survives redraws', async () => {
+  const f = await mountDraftFixture();
+  const { doc, ui, calls } = f;
+  try {
+    for (let i = 0; i < 12; i += 1) doc.getElementById('quick-switch-skip-audio').click();
+    doc.querySelectorAll('.mode-seg-btn[data-mode-option="blacklist"]')[0].click();
+    doc.querySelectorAll('.mode-seg-btn[data-mode-option="whitelist"]')[1].click();
+    setDraftInput(doc, 'delay-input', '1200');
+    setDraftInput(doc, 'quick-delay-input', '800');
+    assert.equal(mutations(calls).length, 0);
+    assert.equal(doc.getElementById('apply-config').disabled, true);
+    assert.match(doc.getElementById('config-draft-state').textContent, /与设备一致/);
+    setDraftInput(doc, 'quick-delay-input', '');
+    await ui.syncStatus({ silent: true });
+    doc.getElementById('tab-policy').click();
+    doc.getElementById('btn-theme').click();
+    assert.equal(doc.getElementById('quick-delay-input').value, '');
+    assert.equal(doc.getElementById('delay-input').value, '');
+    assert.equal(doc.getElementById('apply-config').disabled, true);
+    assert.match(doc.getElementById('config-draft-hint').textContent, /100–30000/);
+    setDraftInput(doc, 'delay-input', '800');
+    assert.match(doc.getElementById('config-draft-state').textContent, /与设备一致/);
+  } finally { ui.destroy(); }
+});
+
+test('background polling and visibility reads preserve dirty values and their original base revision', async () => {
+  const f = await mountDraftFixture({ autoPollMs: 15 });
+  const { doc, ui, status, calls } = f;
+  try {
+    const baseline = status.configRevision;
+    setDraftInput(doc, 'delay-input', '1400');
+    saveMockConfig(status, { ...status.config, delayMs: 900 });
+    const reads = calls.filter(([command]) => command === 'status').length;
+    await waitForUi(() => calls.filter(([command]) => command === 'status').length > reads);
+    doc.visibilityState = 'hidden'; doc.dispatchDocEvent('visibilitychange');
+    doc.visibilityState = 'visible'; doc.dispatchDocEvent('visibilitychange');
+    await waitForUi(() => !doc.getElementById('refresh').disabled);
+    assert.equal(doc.getElementById('delay-input').value, '1400');
+    assert.equal(doc.getElementById('quick-delay-input').value, '1400');
+    assert.equal(doc.getElementById('delay-input').disabled, false);
+    f.onApply = async revision => {
+      assert.equal(revision, baseline);
+      const error = new Error('设备配置已变化');
+      error.code = 'CONFIG_CONFLICT';
+      Object.assign(error, { config: status.config, configRevision: status.configRevision });
+      throw error;
+    };
+    doc.getElementById('apply-config').click();
+    await waitForUi(() => /设备配置已变化/.test(doc.getElementById('config-action-message').textContent));
+    assert.equal(doc.getElementById('delay-input').value, '1400');
+    assert.equal(doc.getElementById('apply-config').disabled, true);
+    await ui.syncStatus({ silent: true });
+    assert.equal(doc.getElementById('delay-input').value, '1400');
+    assert.equal(mutations(calls).length, 1);
+  } finally { ui.destroy(); }
+});
+
+test('explicit refresh requires cancellable confirmation and only successful reads replace a draft', async () => {
+  const f = await mountDraftFixture({ refreshConfirmMs: 25 });
+  const { doc, ui, status, calls } = f;
+  try {
+    setDraftInput(doc, 'delay-input', '1200');
+    const initialReads = calls.length;
+    doc.getElementById('refresh-config').click();
+    assert.equal(doc.getElementById('config-refresh-hint').hidden, false);
+    assert.equal(calls.length, initialReads);
+    doc.getElementById('cancel-config-refresh').click();
+    assert.equal(doc.getElementById('config-refresh-hint').hidden, true);
+    assert.equal(doc.getElementById('delay-input').value, '1200');
+    doc.getElementById('refresh').click();
+    await waitForUi(() => doc.getElementById('config-refresh-hint').hidden);
+    assert.equal(calls.length, initialReads);
+    f.onStatus = async () => { throw new Error('读取设备失败'); };
+    doc.getElementById('refresh-config').click();
+    doc.getElementById('refresh-config').click();
+    await waitForUi(() => /刷新失败/.test(doc.getElementById('config-action-message').textContent));
+    assert.equal(doc.getElementById('delay-input').value, '1200');
+    assert.equal(doc.getElementById('apply-config').disabled, false);
+    f.onStatus = null;
+    saveMockConfig(status, { ...status.config, delayMs: 900 });
+    doc.getElementById('refresh-config').click();
+    doc.getElementById('refresh-config').click();
+    await waitForUi(() => doc.getElementById('delay-input').value === '900');
+    assert.equal(doc.getElementById('apply-config').disabled, true);
+    assert.match(doc.getElementById('config-draft-state').textContent, /与设备一致/);
+    assert.equal(mutations(calls).length, 0);
+  } finally { ui.destroy(); }
+});
+
+test('new edits during a confirmed refresh survive its read while ordinary read activity leaves editors enabled', async () => {
+  const f = await mountDraftFixture();
+  const { doc, ui, status } = f;
+  const gate = deferred();
+  try {
+    setDraftInput(doc, 'delay-input', '1200');
+    f.onStatus = () => gate.promise;
+    doc.getElementById('refresh-config').click();
+    doc.getElementById('refresh-config').click();
+    assert.equal(doc.getElementById('delay-input').disabled, false);
+    setDraftInput(doc, 'quick-delay-input', '1500');
+    gate.resolve(structuredClone(status));
+    await waitForUi(() => /新编辑已保留/.test(doc.getElementById('config-action-message').textContent));
+    assert.equal(doc.getElementById('delay-input').value, '1500');
+    assert.match(doc.getElementById('config-draft-state').textContent, /1 项未应用/);
+  } finally { gate.resolve(structuredClone(status)); ui.destroy(); }
+});
+
+test('lock or write failure preserves all six draft fields and defaults only stage until apply', async () => {
+  const f = await mountDraftFixture({ status: { config: {
+    mode: 'blacklist', delayMs: 1500, skipActiveAudio: false,
+    allowSystemApps: true, purgeOnUninstall: true, logLevel: 'debug',
+  } } });
+  const { doc, ui, status, calls } = f;
+  try {
+    const oldConfig = structuredClone(status.config);
+    const oldLists = [status.whitelist.slice(), status.blacklist.slice()];
+    doc.getElementById('btn-reset-config').click();
+    assert.equal(mutations(calls).length, 0);
+    assert.deepEqual(status.config, oldConfig);
+    assert.match(doc.getElementById('config-draft-state').textContent, /6 项未应用/);
+    for (const code of ['LOCK_BUSY', 'CONFIG_WRITE_FAILED']) {
+      f.onApply = async () => { const error = new Error(`backend ${code}`); error.code = code; throw error; };
+      doc.getElementById('apply-config').click();
+      const expectedNotice = code === 'LOCK_BUSY'
+        ? '模块正在处理其他操作，更改已保留。请稍后重新应用。' : `backend ${code}`;
+      await waitForUi(() => doc.getElementById('config-action-message').textContent.includes(expectedNotice));
+      if (code === 'LOCK_BUSY') {
+        assert.equal(doc.getElementById('config-action-message').textContent, expectedNotice);
+      }
+      assert.equal(doc.getElementById('delay-input').value, '800');
+      assert.equal(doc.getElementById('switch-skip-audio').getAttribute('aria-checked'), 'true');
+      assert.match(doc.getElementById('config-draft-state').textContent, /6 项未应用/);
+      assert.equal(doc.getElementById('apply-config').disabled, false);
+      assert.deepEqual(status.config, oldConfig);
+    }
+    f.onApply = null;
+    doc.getElementById('apply-config').click();
+    await waitForUi(() => /配置已保存/.test(doc.getElementById('config-action-message').textContent));
+    assert.deepEqual(status.config, makeValidStatus().config);
+    assert.deepEqual([status.whitelist, status.blacklist], oldLists);
+    assert.ok(!calls.some(([command]) => command === 'reset-config' || command === 'set-config'));
+  } finally { ui.destroy(); }
+});
+
+test('a confirmed save unlocks editing before optional slow apps reads and survives a later status failure', async () => {
+  const f = await mountDraftFixture();
+  const { doc, ui } = f;
+  const gate = deferred();
+  try {
+    doc.querySelectorAll('.mode-seg-btn[data-mode-option="blacklist"]')[0].click();
+    f.onStatus = async () => { throw new Error('后续状态读取失败'); };
+    f.onApps = () => gate.promise;
+    doc.getElementById('apply-config').click();
+    await waitForUi(() => /后续状态读取失败/.test(doc.getElementById('error-banner').textContent));
+    assert.match(doc.getElementById('config-action-message').textContent, /配置已保存/);
+    assert.equal(doc.getElementById('delay-input').disabled, false);
+    assert.equal(doc.getElementById('quick-switch-skip-audio').disabled, false);
+    assert.equal(doc.getElementById('apply-config').disabled, true);
+    setDraftInput(doc, 'delay-input', '1400');
+    assert.equal(doc.getElementById('apply-config').disabled, false);
+    gate.resolve(structuredClone(f.apps));
+    await waitForUi(() => !doc.getElementById('refresh').disabled);
+    assert.equal(doc.getElementById('delay-input').value, '1400');
+  } finally { gate.resolve(structuredClone(f.apps)); ui.destroy(); }
+});
+
+test('a real bridge timeout retains the draft and a same-target retry stays FIFO and idempotent', async () => {
+  const doc = createFakeDoc();
+  const status = makeValidStatus();
+  const apps = makeValidApps();
+  const gate = deferred();
+  const entered = deferred();
+  const writes = [];
+  let active = 0; let maxConcurrent = 0;
+  const client = createApiClient(async shell => {
+    active += 1; maxConcurrent = Math.max(maxConcurrent, active);
+    try {
+      const [command, ...args] = shell.split(' ').slice(2);
+      if (command === 'status') return { errno: 0, stdout: JSON.stringify(status) };
+      if (command === 'apps') return { errno: 0, stdout: JSON.stringify(apps) };
+      assert.equal(command, 'apply-config');
+      writes.push(args);
+      const config = {
+        mode: args[1], delayMs: Number(args[2]), skipActiveAudio: args[3] === 'true',
+        allowSystemApps: args[4] === 'true', purgeOnUninstall: args[5] === 'true', logLevel: args[6],
+      };
+      // Model the backend's desired-state equality check before revision CAS.
+      if (getConfigRevision(config) !== status.configRevision && args[0] !== status.configRevision) {
+        return { errno: 1, stdout: JSON.stringify({ ok: false, code: 'CONFIG_CONFLICT', message: '设备配置已变化' }) };
+      }
+      const response = saveMockConfig(status, config);
+      if (writes.length === 1) { entered.resolve(); await gate.promise; }
+      return { errno: 0, stdout: JSON.stringify(response) };
+    } finally { active -= 1; }
+  }, () => true, { timeoutMs: 40 });
+  const ui = mountApp(doc, client, { autoPollMs: 0 });
+  try {
+    await waitForUi(() => !doc.getElementById('refresh').disabled && doc.getElementById('delay-input').value === '800');
+    setDraftInput(doc, 'delay-input', '1400');
+    doc.getElementById('apply-config').click();
+    await entered.promise;
+    await waitForUi(() => /超时/.test(doc.getElementById('config-action-message').textContent));
+    assert.equal(doc.getElementById('delay-input').value, '1400');
+    assert.match(doc.getElementById('config-draft-state').textContent, /1 项未应用/);
+    assert.equal(doc.getElementById('apply-config').disabled, false);
+    doc.getElementById('apply-config').click();
+    assert.equal(writes.length, 1);
+    gate.resolve();
+    await waitForUi(() => /配置已与设备一致/.test(doc.getElementById('config-action-message').textContent));
+    assert.equal(writes.length, 2);
+    assert.deepEqual(writes[1], writes[0]);
+    assert.equal(maxConcurrent, 1);
+    assert.equal(status.config.delayMs, 1400);
+    assert.equal(doc.getElementById('apply-config').disabled, true);
+  } finally { gate.resolve(); ui.destroy(); }
+});
+
+test('an older status response cannot overwrite a newer confirmed configuration save', async () => {
+  const f = await mountDraftFixture();
+  const { doc, ui, status } = f;
+  const gate = deferred();
+  try {
+    const oldStatus = structuredClone(status);
+    f.onStatus = () => gate.promise;
+    const read = ui.syncStatus({ silent: true });
+    assert.equal(doc.getElementById('delay-input').disabled, false);
+    setDraftInput(doc, 'delay-input', '1700');
+    assert.equal(doc.getElementById('apply-config').disabled, false);
+    doc.getElementById('apply-config').click();
+    await waitForUi(() => /配置已保存/.test(doc.getElementById('config-action-message').textContent));
+    gate.resolve(oldStatus);
+    await read;
+    assert.equal(doc.getElementById('delay-input').value, '1700');
+    assert.match(doc.getElementById('daemon-message').textContent, /1700ms/);
+    assert.match(doc.getElementById('config-draft-state').textContent, /与设备一致/);
+    assert.equal(doc.getElementById('apply-config').disabled, true);
+  } finally { gate.resolve(structuredClone(status)); ui.destroy(); }
 });

@@ -702,30 +702,235 @@ sr_json_unescape() {
     printf '%s' "$_sr_out"
 }
 
-sr_read_config_val() {
-    _sr_key=$1
-    _sr_def=$2
-    _sr_conf="$STATE/config.conf"
-    if [ ! -r "$_sr_conf" ] || [ -L "$_sr_conf" ]; then
-        printf '%s\n' "$_sr_def"
-        return 0
+# The batch bridge has a fixed six-value schema; all values are canonical.
+sr_valid_config_values() {
+    [ "$#" -eq 6 ] || return 1
+    case "$1" in whitelist|blacklist) : ;; *) return 1 ;; esac
+    case "$2" in ''|*[!0-9]*|0*) return 1 ;; esac
+    [ "${#2}" -ge 3 ] && [ "${#2}" -le 5 ] || return 1
+    [ "$2" -ge 100 ] && [ "$2" -le 30000 ] || return 1
+    for _sr_bool in "$3" "$4" "$5"; do
+        case "$_sr_bool" in true|false) : ;; *) return 1 ;; esac
+    done
+    case "$6" in warn|info|debug) : ;; *) return 1 ;; esac
+}
+
+sr_valid_config_revision() (
+    [ "$#" -eq 1 ] && [ "${#1}" -le 64 ] || exit 1
+    _sr_revision=$1
+    case "$_sr_revision" in *[!a-z0-9:]*|'' ) exit 1 ;; esac
+    case "$_sr_revision" in v1:*) _sr_revision_values=${_sr_revision#v1:} ;; *) exit 1 ;; esac
+    IFS=:
+    set -f
+    # Intentional splitting of the bounded, character-validated tuple only.
+    # shellcheck disable=SC2086
+    set -- $_sr_revision_values
+    sr_valid_config_values "$@" || exit 1
+    [ "$_sr_revision" = "v1:$1:$2:$3:$4:$5:$6" ]
+)
+
+sr_set_config_snapshot() {
+    _SR_CONFIG_MODE=$1
+    _SR_CONFIG_DELAY=$2
+    _SR_CONFIG_AUDIO=$3
+    _SR_CONFIG_SYSTEM=$4
+    _SR_CONFIG_PURGE=$5
+    _SR_CONFIG_LOG=$6
+}
+
+sr_config_revision() {
+    printf 'v1:%s:%s:%s:%s:%s:%s' "$_SR_CONFIG_MODE" "$_SR_CONFIG_DELAY" \
+        "$_SR_CONFIG_AUDIO" "$_SR_CONFIG_SYSTEM" "$_SR_CONFIG_PURGE" "$_SR_CONFIG_LOG"
+}
+
+# Rust str::trim uses Unicode White_Space. Match those exact UTF-8 sequences
+# instead of locale-sensitive [:space:] (which differs across Android shells).
+sr_trim_config_space() {
+    if [ "${_SR_CONFIG_SPACE_READY:-0}" != 1 ]; then
+        _SR_CONFIG_ASCII_SPACE=$(printf ' \t\r\n\v\f')
+        _SR_CONFIG_UNICODE_SPACE=$(printf '\302\205 \302\240 \341\232\200 \342\200\200 \342\200\201 \342\200\202 \342\200\203 \342\200\204 \342\200\205 \342\200\206 \342\200\207 \342\200\210 \342\200\211 \342\200\212 \342\200\250 \342\200\251 \342\200\257 \342\201\237 \343\200\200')
+        _SR_CONFIG_SPACE_READY=1
     fi
-    _sr_cr=$(printf '\r')
-    _sr_found_val=""
-    while IFS= read -r _sr_raw || [ -n "$_sr_raw" ]; do
-        _sr_raw=${_sr_raw%"$_sr_cr"}
-        _sr_line=${_sr_raw#"${_sr_raw%%[! 	]*}"}
+    _sr_trimmed=$1
+    _sr_space_old_ifs=$IFS
+    IFS=' '
+    while :; do
+        _sr_space_before=$_sr_trimmed
+        _sr_trimmed=${_sr_trimmed#"${_sr_trimmed%%[!"$_SR_CONFIG_ASCII_SPACE"]*}"}
+        _sr_trimmed=${_sr_trimmed%"${_sr_trimmed##*[!"$_SR_CONFIG_ASCII_SPACE"]}"}
+        # Deliberate splitting of the constant space-separated character list.
+        # shellcheck disable=SC2086
+        for _sr_space in $_SR_CONFIG_UNICODE_SPACE; do
+            _sr_trimmed=${_sr_trimmed#"$_sr_space"}
+            _sr_trimmed=${_sr_trimmed%"$_sr_space"}
+        done
+        [ "$_sr_trimmed" != "$_sr_space_before" ] || break
+    done
+    IFS=$_sr_space_old_ifs
+}
+
+# Read the file once before shell read/command substitution can discard NULs.
+# A byte-oriented POSIX sed state machine accepts complete UTF-8 codepoints.
+# Prefix valid lines so a terminal error marker cannot be confused with content.
+sr_read_config_source() {
+    _sr_conf="$STATE/config.conf"
+    [ -f "$_sr_conf" ] && [ -r "$_sr_conf" ] && [ -s "$_sr_conf" ] \
+        && [ ! -L "$_sr_conf" ] || return 1
+    _sr_utf8_script=$(printf 'h\n:valid\ns/^[\001-\177][\001-\177]*//\nt valid\ns/^[\302-\337][\200-\277]//\nt valid\ns/^\340[\240-\277][\200-\277]//\nt valid\ns/^[\341-\354\356-\357][\200-\277][\200-\277]//\nt valid\ns/^\355[\200-\237][\200-\277]//\nt valid\ns/^\360[\220-\277][\200-\277][\200-\277]//\nt valid\ns/^[\361-\363][\200-\277][\200-\277][\200-\277]//\nt valid\ns/^\364[\200-\217][\200-\277][\200-\277]//\nt valid\n/^$/ {\ng\ns/^/V/\np\nb\n}\ns/.*/E/\np\nq\n')
+    _SR_CONFIG_SOURCE=$(
+        { LC_ALL=C tr '\000' '\377' < "$_sr_conf" || printf '\377'; } \
+            | LC_ALL=C sed -n "$_sr_utf8_script"
+    ) || return 1
+    _sr_source_newline='
+'
+    case "$_SR_CONFIG_SOURCE" in
+        ''|E|*"$_sr_source_newline"E) return 1 ;;
+    esac
+}
+
+# One open/read produces both the status values and their semantic CAS revision.
+# Preserve the same last-valid-value compatibility rules as Rust and legacy reads.
+sr_read_config_snapshot() {
+    sr_read_config_source || return 1
+    sr_set_config_snapshot whitelist 800 true false false info
+    while IFS= read -r _sr_source_line; do
+        sr_trim_config_space "${_sr_source_line#V}"
+        _sr_line=$_sr_trimmed
         case "$_sr_line" in
             ""|\#*) continue ;;
             *=*) : ;;
             *) continue ;;
         esac
-        _sr_k=${_sr_line%%=*}
-        _sr_k=${_sr_k%"${_sr_k##*[! 	]}"}
+        sr_trim_config_space "${_sr_line%%=*}"
+        _sr_key=$_sr_trimmed
+        sr_trim_config_space "${_sr_line#*=}"
+        _sr_val=$_sr_trimmed
+        case "$_sr_val" in
+            \"*\") _sr_val=${_sr_val#\"}; _sr_val=${_sr_val%\"} ;;
+            \'*\') _sr_val=${_sr_val#\'}; _sr_val=${_sr_val%\'} ;;
+        esac
+        case "$_sr_key" in
+            MODE)
+                _sr_val=$(sr_to_lower "$_sr_val")
+                case "$_sr_val" in whitelist|blacklist) _SR_CONFIG_MODE=$_sr_val ;; esac
+                ;;
+            DELAY_MS)
+                if _sr_val=$(sr_parse_delay_ms "$_sr_val"); then _SR_CONFIG_DELAY=$_sr_val; fi
+                ;;
+            SKIP_ACTIVE_AUDIO|ALLOW_SYSTEM_APPS|PURGE_ON_UNINSTALL)
+                sr_trim_config_space "$_sr_val"
+                _sr_val=$(sr_to_lower "$_sr_trimmed")
+                case "$_sr_val" in
+                    true|1|yes|on) _sr_val=true ;;
+                    false|0|no|off) _sr_val=false ;;
+                    *) continue ;;
+                esac
+                case "$_sr_key" in
+                    SKIP_ACTIVE_AUDIO) _SR_CONFIG_AUDIO=$_sr_val ;;
+                    ALLOW_SYSTEM_APPS) _SR_CONFIG_SYSTEM=$_sr_val ;;
+                    PURGE_ON_UNINSTALL) _SR_CONFIG_PURGE=$_sr_val ;;
+                esac
+                ;;
+            LOG_LEVEL)
+                _sr_val=$(sr_to_lower "$_sr_val")
+                case "$_sr_val" in
+                    warning) _SR_CONFIG_LOG=warn ;;
+                    warn|info|debug) _SR_CONFIG_LOG=$_sr_val ;;
+                esac
+                ;;
+        esac
+    done <<EOF
+$_SR_CONFIG_SOURCE
+EOF
+}
+
+_sr_emit_config_line() {
+    case "$1" in
+        MODE) printf 'MODE=%s\n' "$_SR_CONFIG_MODE" ;;
+        DELAY_MS) printf 'DELAY_MS=%s\n' "$_SR_CONFIG_DELAY" ;;
+        SKIP_ACTIVE_AUDIO) printf 'SKIP_ACTIVE_AUDIO=%s\n' "$_SR_CONFIG_AUDIO" ;;
+        ALLOW_SYSTEM_APPS) printf 'ALLOW_SYSTEM_APPS=%s\n' "$_SR_CONFIG_SYSTEM" ;;
+        PURGE_ON_UNINSTALL) printf 'PURGE_ON_UNINSTALL=%s\n' "$_SR_CONFIG_PURGE" ;;
+        LOG_LEVEL) printf 'LOG_LEVEL=%s\n' "$_SR_CONFIG_LOG" ;;
+        *) return 1 ;;
+    esac
+}
+
+_sr_render_config_snapshot() {
+    _sr_seen_keys='|'
+    _sr_cr=$(printf '\r')
+    while IFS= read -r _sr_source_line; do
+        _sr_raw=${_sr_source_line#V}
+        _sr_clean=${_sr_raw%"$_sr_cr"}
+        sr_trim_config_space "$_sr_clean"
+        _sr_line=$_sr_trimmed
+        _sr_key=''
+        case "$_sr_line" in
+            ""|\#*) : ;;
+            *=*)
+                sr_trim_config_space "${_sr_line%%=*}"
+                _sr_key=$_sr_trimmed
+                ;;
+        esac
+        case "$_sr_key" in
+            MODE|DELAY_MS|SKIP_ACTIVE_AUDIO|ALLOW_SYSTEM_APPS|PURGE_ON_UNINSTALL|LOG_LEVEL)
+                case "$_sr_seen_keys" in
+                    *"|$_sr_key|"*) : ;;
+                    *)
+                        _sr_emit_config_line "$_sr_key" || return 1
+                        _sr_seen_keys="$_sr_seen_keys$_sr_key|"
+                        ;;
+                esac
+                ;;
+            *) printf '%s\n' "$_sr_clean" || return 1 ;;
+        esac
+    done <<EOF
+$_SR_CONFIG_SOURCE
+EOF
+    for _sr_key in MODE DELAY_MS SKIP_ACTIVE_AUDIO ALLOW_SYSTEM_APPS PURGE_ON_UNINSTALL LOG_LEVEL; do
+        case "$_sr_seen_keys" in
+            *"|$_sr_key|"*) : ;;
+            *) _sr_emit_config_line "$_sr_key" || return 1 ;;
+        esac
+    done
+}
+
+sr_write_config_snapshot() {
+    [ "$_SR_CTL_LOCK_HELD" = 1 ] || return 1
+    _sr_conf="$STATE/config.conf"
+    [ -f "$_sr_conf" ] && [ -r "$_sr_conf" ] && [ ! -L "$_sr_conf" ] || return 1
+    _sr_tmp=$(sr_mktemp_file "$STATE" ".config.conf.tmp") || return 1
+    if ! _sr_render_config_snapshot > "$_sr_tmp" || ! chmod 600 "$_sr_tmp"; then
+        rm -f "$_sr_tmp" 2>/dev/null || true
+        return 1
+    fi
+    if [ -L "$_sr_conf" ] || ! mv -f "$_sr_tmp" "$_sr_conf"; then
+        rm -f "$_sr_tmp" 2>/dev/null || true
+        return 1
+    fi
+}
+
+sr_read_config_val() {
+    _sr_key=$1
+    _sr_def=$2
+    if ! sr_read_config_source; then
+        printf '%s\n' "$_sr_def"
+        return 0
+    fi
+    _sr_found_val=""
+    while IFS= read -r _sr_source_line; do
+        sr_trim_config_space "${_sr_source_line#V}"
+        _sr_line=$_sr_trimmed
+        case "$_sr_line" in
+            ""|\#*) continue ;;
+            *=*) : ;;
+            *) continue ;;
+        esac
+        sr_trim_config_space "${_sr_line%%=*}"
+        _sr_k=$_sr_trimmed
         [ "$_sr_k" = "$_sr_key" ] || continue
-        _sr_val=${_sr_line#*=}
-        _sr_val=${_sr_val#"${_sr_val%%[! 	]*}"}
-        _sr_val=${_sr_val%"${_sr_val##*[! 	]}"}
+        sr_trim_config_space "${_sr_line#*=}"
+        _sr_val=$_sr_trimmed
         case "$_sr_val" in
             \"*\") _sr_val=${_sr_val#\"}; _sr_val=${_sr_val%\"} ;;
             \'*\') _sr_val=${_sr_val#\'}; _sr_val=${_sr_val%\'} ;;
@@ -740,9 +945,8 @@ sr_read_config_val() {
                 _sr_val=$(sr_parse_delay_ms "$_sr_val") || continue
                 ;;
             SKIP_ACTIVE_AUDIO|ALLOW_SYSTEM_APPS|PURGE_ON_UNINSTALL)
-                _sr_val=${_sr_val#"${_sr_val%%[![:space:]]*}"}
-                _sr_val=${_sr_val%"${_sr_val##*[![:space:]]}"}
-                _sr_val=$(sr_to_lower "$_sr_val")
+                sr_trim_config_space "$_sr_val"
+                _sr_val=$(sr_to_lower "$_sr_trimmed")
                 case "$_sr_val" in
                     true|1|yes|on) _sr_val=true ;;
                     false|0|no|off) _sr_val=false ;;
@@ -761,7 +965,9 @@ sr_read_config_val() {
         if [ -n "$_sr_val" ]; then
             _sr_found_val=$_sr_val
         fi
-    done < "$_sr_conf"
+    done <<EOF
+$_SR_CONFIG_SOURCE
+EOF
     if [ -n "$_sr_found_val" ]; then
         printf '%s\n' "$_sr_found_val"
     else
@@ -772,34 +978,35 @@ sr_read_config_val() {
 sr_write_config_val() {
     _sr_key=$1
     _sr_val=$2
-    _sr_conf="$STATE/config.conf"
-    [ ! -L "$_sr_conf" ] || return 1
+    sr_read_config_source || return 1
     _sr_tmp=$(sr_mktemp_file "$STATE" ".config.conf.tmp") || return 1
     _sr_cr=$(printf '\r')
     _sr_found=0
-    if [ -r "$_sr_conf" ]; then
-        while IFS= read -r _sr_raw || [ -n "$_sr_raw" ]; do
-            _sr_clean=${_sr_raw%"$_sr_cr"}
-            _sr_line=${_sr_clean#"${_sr_clean%%[! 	]*}"}
-            _sr_match=0
-            case "$_sr_line" in
-                ""|\#*) : ;;
-                *=*)
-                    _sr_k=${_sr_line%%=*}
-                    _sr_k=${_sr_k%"${_sr_k##*[! 	]}"}
-                    [ "$_sr_k" = "$_sr_key" ] && _sr_match=1
-                    ;;
-            esac
-            if [ "$_sr_match" = "1" ]; then
-                if [ "$_sr_found" = "0" ]; then
-                    printf '%s=%s\n' "$_sr_key" "$_sr_val" >> "$_sr_tmp" || { rm -f "$_sr_tmp" 2>/dev/null || true; return 1; }
-                    _sr_found=1
-                fi
-            else
-                printf '%s\n' "$_sr_clean" >> "$_sr_tmp" || { rm -f "$_sr_tmp" 2>/dev/null || true; return 1; }
+    while IFS= read -r _sr_source_line; do
+        _sr_raw=${_sr_source_line#V}
+        _sr_clean=${_sr_raw%"$_sr_cr"}
+        sr_trim_config_space "$_sr_clean"
+        _sr_line=$_sr_trimmed
+        _sr_match=0
+        case "$_sr_line" in
+            ""|\#*) : ;;
+            *=*)
+                sr_trim_config_space "${_sr_line%%=*}"
+                _sr_k=$_sr_trimmed
+                [ "$_sr_k" = "$_sr_key" ] && _sr_match=1
+                ;;
+        esac
+        if [ "$_sr_match" = "1" ]; then
+            if [ "$_sr_found" = "0" ]; then
+                printf '%s=%s\n' "$_sr_key" "$_sr_val" >> "$_sr_tmp" || { rm -f "$_sr_tmp" 2>/dev/null || true; return 1; }
+                _sr_found=1
             fi
-        done < "$_sr_conf"
-    fi
+        else
+            printf '%s\n' "$_sr_clean" >> "$_sr_tmp" || { rm -f "$_sr_tmp" 2>/dev/null || true; return 1; }
+        fi
+    done <<EOF
+$_SR_CONFIG_SOURCE
+EOF
     if [ "$_sr_found" = "0" ]; then
         printf '%s=%s\n' "$_sr_key" "$_sr_val" >> "$_sr_tmp" || { rm -f "$_sr_tmp" 2>/dev/null || true; return 1; }
     fi

@@ -39,8 +39,8 @@
 
 | 重要代码 | 功能 | 关键符号 | 调用方 / 使用方 |
 | --- | --- | --- | --- |
-| `module/lib/common.sh` | BusyBox 探测、`flock`/`.ctl.lock`、JSON 转义与原子配置读写 | `sr_lock_acquire`, `sr_io_lock_acquire`, `sr_json_quote`, `sr_write_config_val` | 被 `control.sh`、`service.sh`、`action.sh`、`uninstall.sh` 引入 |
-| `module/control.sh` | WebUI 后端允许列表 CLI 桥接与 JSON 输出 | `emit_status`, `emit_apps`, `emit_history_json` | 由 WebUI `api.mjs` 通过 `ksu.exec` 调用 |
+| `module/lib/common.sh` | BusyBox 探测、`flock`/`.ctl.lock`、JSON 转义与原子配置读写 | `sr_lock_acquire`, `sr_io_lock_acquire`, `sr_json_quote`, `sr_read_config_snapshot`, `sr_write_config_snapshot`, `sr_write_config_val` | 被 `control.sh`、`service.sh`、`action.sh`、`uninstall.sh` 引入 |
+| `module/control.sh` | WebUI 后端允许列表 CLI 桥接、配置版本比较与批量保存 | `emit_status`, `emit_config_snapshot`, `apply-config`, `emit_apps`, `emit_history_json` | 由 WebUI `api.mjs` 通过 `ksu.exec` 调用 |
 | `module/customize.sh` | 校验 `arm64-v8a` ABI、初始化 `/data/adb/swipereaper/` 与保留旧配置 | `ABI_ARCH`, `STATE` | 管理器刷入压缩包时由安装框架加载 |
 | `module/service.sh` | 检查启用状态后异步等待开机完成并延迟 10 秒拉起守护 | `SWIPEREAPER_BOOT_DELAY`, `SWIPEREAPER_BOOT_WAIT_MAX` | Root 框架在 `late_start service` 阶段执行 |
 | `module/action.sh` | 管理器 Action 一键启动/暂停守护并输出计数摘要 | `sr_daemon_alive`, `sr_split_history_row` | 用户点击管理器模块 Action 按钮时执行 |
@@ -58,7 +58,7 @@
 | 重要代码 | 功能 | 关键符号 | 调用方 / 使用方 |
 | --- | --- | --- | --- |
 | `module/webroot/api.mjs` | FIFO 串行命令桥、输入白名单校验、响应校验与元信息/图标解析 | `buildCommand`, `createApiClient`, `validateStatus`, `enrichAppMeta`, `getAppIconUrl` | 被 `app.mjs` 导入并被 `tests/webui.test.mjs` 测试 |
-| `module/webroot/app.mjs` | 三页签与快捷配置同步、Monet 极性探测、APP 卡片分页与系统显隐过滤 | `mountApp`, `reconcileAppsWithStatus`, `resolveAppRowState`, `filterApps` | 由 `index.html` 加载运行 |
+| `module/webroot/app.mjs` | 三页签与共享策略草稿、统一应用/刷新、Monet 极性探测、APP 卡片分页与系统显隐过滤 | `mountApp`, `applyConfigDraft`, `acceptStatus`, `reconcileAppsWithStatus`, `resolveAppRowState`, `filterApps` | 由 `index.html` 加载运行 |
 | `module/webroot/index.html` | 三页签控制台页面结构、快捷配置卡与严格 CSP 声明（含 `ksu:` 图标） | `panel-apps`, `quick-config-card`, `apps-options-menu`, `panel-policy` | 宿主 WebUI 容器入口 |
 | `module/webroot/style.css` | MD3 色彩变量、Monet 兼容与 pre-`color-mix()` 回退样式 | `data-theme`, `data-monet` | 由 `index.html` 引入 |
 
@@ -72,7 +72,7 @@
 
 | 重要代码 | 功能 | 关键符号 | 调用方 / 使用方 |
 | --- | --- | --- | --- |
-| `tests/shell_test.sh` | 11 组模块脚本隔离集成测试（含 `dash`/`busybox sh` 兼容） | `assert_contains`, mock `swipereaperd` | 本地开发、CI (`checks.yml`) 与 `make test` |
+| `tests/shell_test.sh` | 模块脚本隔离集成测试，覆盖配置批量保存/冲突/幂等及 `dash`/`busybox sh` 兼容 | `assert_contains`, mock `swipereaperd` | 本地开发、CI (`checks.yml`) 与 `make test` |
 | `tests/build_version_test.sh` | 8 组共享构建版本契约回归 | `sr_resolve_build_version`, `sr_check_module_prop` | 本地、三种 Shell 的 CI 校验与 `make test` |
 | `tests/webui.test.mjs` | 前端白名单、FIFO/迟到重试、元信息缓存、分页、主题与模拟 DOM 交互测试 | `createFakeDoc`, `FakeElement` | 本地开发、CI 与 `make test` |
 
