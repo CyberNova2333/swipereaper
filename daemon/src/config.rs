@@ -102,6 +102,8 @@ pub struct ConfigState {
     white_stamp: FileStamp,
     black_stamp: FileStamp,
     paused_exists: bool,
+    pending_stamp: FileStamp,
+    policy_unavailable: bool,
 }
 
 impl Default for ConfigState {
@@ -115,8 +117,37 @@ impl Default for ConfigState {
             white_stamp: FileStamp::default(),
             black_stamp: FileStamp::default(),
             paused_exists: false,
+            pending_stamp: FileStamp::default(),
+            policy_unavailable: false,
         }
     }
+}
+
+fn lock_lists_snapshot(dir: &Path) -> io::Result<fs::File> {
+    let path = dir.join(".lists.lock");
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid list lock"));
+        }
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    let file = crate::sys::acquire_advisory_flock_blocking(&path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid list lock"));
+    }
+    Ok(file)
+}
+
+fn read_journal_list(path: &Path) -> io::Result<HashSet<String>> {
+    if !fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid list journal"));
+    }
+    let source = fs::read_to_string(path)?;
+    if source.contains('\0') {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "damaged list journal"));
+    }
+    Ok(parse_package_list_str(&source))
 }
 
 pub struct ConfigStore {
@@ -148,6 +179,9 @@ impl ConfigStore {
     {
         let _upd = self.update_lock.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self.reload_locked(dir, false, None);
+        if self.inner.read().unwrap_or_else(|e| e.into_inner()).policy_unavailable {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "list policy unavailable"));
+        }
         let cur_paused = dir.join("paused").exists();
         let next_paused = !cur_paused;
         sync_fn(dir, next_paused)?;
@@ -172,10 +206,38 @@ impl ConfigStore {
         self.reload_locked(dir, force, logger)
     }
 
+    fn block_unavailable_policy(&self, logger: Option<&Logger>) -> bool {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let changed = !guard.policy_unavailable || !guard.paused;
+        guard.policy_unavailable = true;
+        guard.paused = true;
+        drop(guard);
+        if changed {
+            if let Some(log) = logger {
+                log.warn("List transaction unavailable; keeping prior policy and pausing enforcement");
+            }
+        }
+        changed
+    }
+
     fn reload_locked(&self, dir: &Path, force: bool, logger: Option<&Logger>) -> bool {
+        // Only short list transactions hold this lock. The daemon must never
+        // wait on .ctl.lock, which lifecycle commands hold while stopping it.
+        let Ok(_lists_lock) = lock_lists_snapshot(dir) else {
+            return self.block_unavailable_policy(logger);
+        };
+        let pending_path = dir.join(".lists.pending");
+        let pending = match fs::symlink_metadata(&pending_path) {
+            Ok(meta) if meta.file_type().is_dir() => true,
+            Ok(_) => return self.block_unavailable_policy(logger),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(_) => return self.block_unavailable_policy(logger),
+        };
+        let pending_stamp = FileStamp::of(&pending_path);
         let conf_path = dir.join("config.conf");
-        let white_path = dir.join("whitelist.txt");
-        let black_path = dir.join("blacklist.txt");
+        let lists_dir = if pending { &pending_path } else { dir };
+        let white_path = lists_dir.join("whitelist.txt");
+        let black_path = lists_dir.join("blacklist.txt");
         let paused_path = dir.join("paused");
 
         let conf_stamp = FileStamp::of(&conf_path);
@@ -185,6 +247,8 @@ impl ConfigStore {
 
         let prev = self.inner.read().unwrap_or_else(|e| e.into_inner()).clone();
         if !force
+            && !prev.policy_unavailable
+            && prev.pending_stamp == pending_stamp
             && prev.conf_stamp == conf_stamp
             && prev.white_stamp == white_stamp
             && prev.black_stamp == black_stamp
@@ -202,14 +266,26 @@ impl ConfigStore {
             Err(_) => (prev.config.clone(), prev.conf_stamp.clone()),
         };
 
-        let (new_whitelist, next_white_stamp) = match fs::read_to_string(&white_path) {
-            Ok(s) => (parse_package_list_str(&s), white_stamp),
-            Err(_) => (prev.whitelist.clone(), prev.white_stamp.clone()),
-        };
-
-        let (new_blacklist, next_black_stamp) = match fs::read_to_string(&black_path) {
-            Ok(s) => (parse_package_list_str(&s), black_stamp),
-            Err(_) => (prev.blacklist.clone(), prev.black_stamp.clone()),
+        let (new_whitelist, next_white_stamp, new_blacklist, next_black_stamp) = if pending {
+            // A crashed writer may have replaced either live file. The journal
+            // remains the sole committed pair until recovery or atomic commit.
+            let Ok(white) = read_journal_list(&white_path) else {
+                return self.block_unavailable_policy(logger);
+            };
+            let Ok(black) = read_journal_list(&black_path) else {
+                return self.block_unavailable_policy(logger);
+            };
+            (white, white_stamp, black, black_stamp)
+        } else {
+            let (white, ws) = match fs::read_to_string(&white_path) {
+                Ok(s) => (parse_package_list_str(&s), white_stamp),
+                Err(_) => (prev.whitelist.clone(), prev.white_stamp.clone()),
+            };
+            let (black, bs) = match fs::read_to_string(&black_path) {
+                Ok(s) => (parse_package_list_str(&s), black_stamp),
+                Err(_) => (prev.blacklist.clone(), prev.black_stamp.clone()),
+            };
+            (white, ws, black, bs)
         };
 
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
@@ -221,6 +297,8 @@ impl ConfigStore {
         guard.white_stamp = next_white_stamp;
         guard.black_stamp = next_black_stamp;
         guard.paused_exists = paused_exists;
+        guard.pending_stamp = pending_stamp;
+        guard.policy_unavailable = false;
         drop(guard);
 
         if let Some(log) = logger {
@@ -434,6 +512,131 @@ com.eg.valid_pkg2
         fs::write(dir.join("whitelist.txt"), "").unwrap();
         store.reload_if_changed(&dir, true);
         assert!(store.snapshot().whitelist.is_empty(), "an explicit empty list still clears the policy");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_list_transaction_uses_old_pair_on_first_load() {
+        let dir = std::env::temp_dir().join(format!("sr_cfg_journal_{}", crate::sys::current_pid()));
+        let _ = fs::remove_dir_all(&dir);
+        let pending = dir.join(".lists.pending");
+        fs::create_dir_all(&pending).unwrap();
+        fs::write(dir.join("config.conf"), "MODE=whitelist\n").unwrap();
+        fs::write(pending.join("whitelist.txt"), "# committed old white\ncom.example.oldwhite\n").unwrap();
+        fs::write(pending.join("blacklist.txt"), "com.example.oldblack\n").unwrap();
+        fs::write(dir.join("whitelist.txt"), "com.example.newwhite\n").unwrap();
+        fs::write(dir.join("blacklist.txt"), "com.example.newblack\n").unwrap();
+        let store = ConfigStore::load_from_dir(&dir);
+        let old = store.snapshot();
+        assert!(old.whitelist.contains("com.example.oldwhite"));
+        assert!(old.blacklist.contains("com.example.oldblack"));
+        assert!(!old.paused);
+        fs::rename(&pending, dir.join(".lists.committed")).unwrap();
+        assert!(store.reload_if_changed(&dir, false));
+        let new = store.snapshot();
+        assert!(new.whitelist.contains("com.example.newwhite"));
+        assert!(new.blacklist.contains("com.example.newblack"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_reader_waits_for_pair_commit_without_lifecycle_lock_cycle() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("sr_cfg_pair_lock_{}", crate::sys::current_pid()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.conf"), "MODE=whitelist\n").unwrap();
+        fs::write(dir.join("whitelist.txt"), "com.example.oldwhite\n").unwrap();
+        fs::write(dir.join("blacklist.txt"), "com.example.oldblack\n").unwrap();
+        let store = Arc::new(ConfigStore::load_from_dir(&dir));
+
+        // Lifecycle stop/restart may retain .ctl.lock while joining readers.
+        // A reader must complete without needing that lock.
+        let ctl = crate::sys::acquire_advisory_flock_blocking(&dir.join(".ctl.lock.flock")).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let s = Arc::clone(&store);
+        let d = dir.clone();
+        let reader = std::thread::spawn(move || {
+            s.reload_if_changed(&d, true);
+            tx.send(s.snapshot()).unwrap();
+        });
+        let ready = rx.recv_timeout(Duration::from_secs(2));
+        drop(ctl);
+        reader.join().unwrap();
+        assert!(ready.is_ok(), "reader must not wait on lifecycle .ctl.lock");
+
+        let writer = crate::sys::acquire_advisory_flock_blocking(&dir.join(".lists.lock")).unwrap();
+        let pending = dir.join(".lists.pending");
+        fs::create_dir(&pending).unwrap();
+        fs::copy(dir.join("whitelist.txt"), pending.join("whitelist.txt")).unwrap();
+        fs::copy(dir.join("blacklist.txt"), pending.join("blacklist.txt")).unwrap();
+        fs::write(dir.join("whitelist.txt"), "com.example.newwhite\n").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let s = Arc::clone(&store);
+        let d = dir.clone();
+        let reader = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            s.reload_if_changed(&d, true);
+            tx.send(s.snapshot()).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(60)).is_err(),
+            "half-written list pair must not be visible");
+        fs::write(dir.join("blacklist.txt"), "com.example.newblack\n").unwrap();
+        fs::rename(&pending, dir.join(".lists.committed")).unwrap();
+        drop(writer);
+        let snap = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        reader.join().unwrap();
+        assert_eq!(snap.whitelist, HashSet::from(["com.example.newwhite".to_string()]));
+        assert_eq!(snap.blacklist, HashSet::from(["com.example.newblack".to_string()]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_transaction_or_lock_fails_closed_without_changing_pause_file() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("sr_cfg_bad_journal_{}", crate::sys::current_pid()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.conf"), "MODE=whitelist\n").unwrap();
+        fs::write(dir.join("whitelist.txt"), "com.example.keep\n").unwrap();
+        fs::write(dir.join("blacklist.txt"), "com.example.target\n").unwrap();
+        let pending = dir.join(".lists.pending");
+        for problem in ["missing", "nul", "utf8", "symlink", "lock"] {
+            fs::create_dir(&pending).unwrap();
+            fs::write(pending.join("whitelist.txt"), "com.example.keep\n").unwrap();
+            if problem != "missing" {
+                fs::write(pending.join("blacklist.txt"), "com.example.target\n").unwrap();
+            }
+            match problem {
+                "nul" => fs::write(pending.join("blacklist.txt"), b"com.example.target\0\n").unwrap(),
+                "utf8" => fs::write(pending.join("blacklist.txt"), [0xff]).unwrap(),
+                "symlink" => {
+                    fs::remove_file(pending.join("whitelist.txt")).unwrap();
+                    symlink(dir.join("whitelist.txt"), pending.join("whitelist.txt")).unwrap();
+                }
+                "lock" => {
+                    let _ = fs::remove_file(dir.join(".lists.lock"));
+                    symlink(dir.join("whitelist.txt"), dir.join(".lists.lock")).unwrap();
+                }
+                _ => {}
+            }
+            let store = ConfigStore::load_from_dir(&dir);
+            assert!(store.snapshot().paused, "{problem} must fail closed on first load");
+            assert!(!dir.join("paused").exists());
+            let mut toggled = false;
+            assert!(store.toggle_pause_with_disk(&dir, |_, _| { toggled = true; Ok(()) }).is_err());
+            assert!(!toggled, "SIGUSR1 must not bypass unavailable list protection");
+            fs::remove_dir_all(&pending).unwrap();
+            if problem == "lock" { fs::remove_file(dir.join(".lists.lock")).unwrap(); }
+            assert!(store.reload_if_changed(&dir, false));
+            let snap = store.snapshot();
+            assert!(!snap.paused);
+            assert!(snap.whitelist.contains("com.example.keep"));
+            assert!(!dir.join("paused").exists());
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

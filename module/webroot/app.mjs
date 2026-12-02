@@ -3,6 +3,8 @@ import {
   CONFIG_KEYS,
   validateConfig,
   validateConfigSnapshot,
+  validateLists,
+  validateListsSnapshot,
   enrichAppMeta,
   getAppIconUrl,
   isCoreProtectedPackage,
@@ -446,8 +448,6 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     if (key && !configSwitchMap.has(btn)) configSwitchMap.set(btn, key);
   };
   for (const btn of doc.querySelectorAll('.config-switch')) registerConfigSwitch(btn);
-  registerConfigSwitch(doc.getElementById('quick-switch-skip-audio'), 'SKIP_ACTIVE_AUDIO');
-  registerConfigSwitch(doc.getElementById('quick-switch-allow-system'), 'ALLOW_SYSTEM_APPS');
   registerConfigSwitch(doc.getElementById('switch-skip-audio'), 'SKIP_ACTIVE_AUDIO');
   registerConfigSwitch(doc.getElementById('switch-allow-system'), 'ALLOW_SYSTEM_APPS');
   registerConfigSwitch(doc.getElementById('switch-purge-uninstall'), 'PURGE_ON_UNINSTALL');
@@ -465,6 +465,14 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     configDraftHint: doc.getElementById('config-draft-hint'),
     configActionMessage: doc.getElementById('config-action-message'),
     configRefreshHint: doc.getElementById('config-refresh-hint'),
+    applyListsBtn: doc.getElementById('apply-lists'),
+    refreshListsBtn: doc.getElementById('refresh-lists'),
+    cancelListsRefreshBtn: doc.getElementById('cancel-lists-refresh'),
+    listsDraftState: doc.getElementById('lists-draft-state'),
+    listsDraftHint: doc.getElementById('lists-draft-hint'),
+    listsActionMessage: doc.getElementById('lists-action-message'),
+    listsRefreshHint: doc.getElementById('lists-refresh-hint'),
+    listsPending: doc.getElementById('lists-pending'),
     errorBanner: doc.getElementById('error-banner'),
     heroCard: doc.getElementById('hero-card'),
     statusDot: doc.getElementById('status-dot'),
@@ -480,12 +488,6 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     listCount: doc.getElementById('list-count'),
     activeModeFoot: doc.getElementById('active-mode-foot'),
     updatedAt: doc.getElementById('updated-at'),
-    quickConfigSummary: doc.getElementById('quick-config-summary'),
-    toggleQuickConfig: doc.getElementById('toggle-quick-config'),
-    quickConfigBody: doc.getElementById('quick-config-body'),
-    quickDelayForm: doc.getElementById('quick-delay-form'),
-    quickDelayInput: doc.getElementById('quick-delay-input'),
-    quickSaveDelay: doc.getElementById('quick-save-delay'),
     appsListTitle: doc.getElementById('apps-list-title'),
     appsModeHint: doc.getElementById('apps-mode-hint'),
     toggleShowSystem: doc.getElementById('toggle-show-system'),
@@ -552,6 +554,17 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     configConflict: false,
     configNotice: '',
     configNoticeTone: 'neutral',
+    listsBaseline: null,
+    listsDraft: null,
+    listsDraftVersion: 0,
+    listsCommitSeq: 0,
+    applyingLists: false,
+    refreshingLists: false,
+    listsRefreshArmed: false,
+    listsConflict: false,
+    listsNotice: '',
+    listsNoticeTone: 'neutral',
+    lastListsPendingSig: '',
     appsData: null,
     appLabels: new Map(),
     appMeta: new Map(),
@@ -560,7 +573,6 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     hasExplicitShowSystemOpt: typeof options.showSystemApps === 'boolean',
     appSortBy: 'selected',
     appReverseOrder: false,
-    quickConfigExpanded: true,
     manualPkgOpen: false,
     menuOpen: false,
     appsPageLimit: PAGE_SIZE,
@@ -582,6 +594,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
 
   let clearArmTimer = null;
   let configRefreshArmTimer = null;
+  let listsRefreshArmTimer = null;
   let toastTimer = null;
   let pollTimer = null;
   let appSearchTimer = null;
@@ -774,12 +787,12 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
               : state.status?.configRevision !== state.baseConfigRevision ? '设备配置已变化，可刷新同步' : '配置与设备一致';
     }
     if (els.configDraftHint) {
-      els.configDraftHint.textContent = info.error || '六项策略先暂存，应用后保存；名单操作仍即时生效。关闭页面会丢失未应用更改。';
+      els.configDraftHint.textContent = info.error || '策略修改先暂存，点击“应用更改”后保存。名单草稿独立保留；关闭页面会丢失未应用更改。';
       els.configDraftHint.dataset.tone = info.error ? 'bad' : 'neutral';
     }
     if (els.applyConfigBtn) {
       els.applyConfigBtn.disabled = !state.configBaseline || !info.config || info.dirtyCount === 0
-        || state.applyingConfig || state.refreshingConfig || state.busy || state.configConflict;
+        || state.applyingConfig || state.applyingLists || state.refreshingConfig || state.refreshingLists || state.busy || state.configConflict;
       els.applyConfigBtn.textContent = state.applyingConfig ? '保存中…' : '应用更改';
     }
     if (els.refreshConfigBtn) {
@@ -796,7 +809,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
       els.configActionMessage.hidden = !state.configNotice;
       els.configActionMessage.dataset.tone = state.configNoticeTone;
     }
-    const refreshLabel = state.configRefreshArmed ? '确认刷新并放弃未应用更改' : '刷新设备状态与配置';
+    const refreshLabel = '刷新运行状态与应用信息（保留未应用更改）';
     els.refreshBtn.setAttribute('aria-label', refreshLabel);
     els.refreshBtn.setAttribute('title', refreshLabel);
   }
@@ -819,11 +832,175 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     updateControlsAvailability();
   }
 
-  function acceptStatus(data, { replaceDraft = false, draftVersion, commitSeq } = {}) {
+  function listsFromStatus(data) {
+    return validateListsSnapshot({
+      mode: data.config.mode, allowSystemApps: data.config.allowSystemApps,
+      whitelist: data.whitelist, blacklist: data.blacklist,
+    }, { bounded: false });
+  }
+
+  function listsInfo() {
+    if (!state.listsBaseline || !state.listsDraft) return { dirtyCount: 0, error: '' };
+    try {
+      validateLists({ whitelist: state.listsBaseline.whitelist, blacklist: state.listsBaseline.blacklist });
+    } catch {
+      return { dirtyCount: 0, error: '现有名单超过批量编辑上限（每份 1024 项、16384 字节）。名单完整保留；请先在设备配置文件中精简后刷新。' };
+    }
+    let dirtyCount = 0;
+    for (const key of ['whitelist', 'blacklist']) {
+      const before = new Set(state.listsBaseline[key]);
+      const after = new Set(state.listsDraft[key]);
+      for (const pkg of before) if (!after.has(pkg)) dirtyCount += 1;
+      for (const pkg of after) if (!before.has(pkg)) dirtyCount += 1;
+    }
+    return { dirtyCount, error: '' };
+  }
+
+  function listsViewStatus() {
+    if (!state.status || !state.listsBaseline || !state.listsDraft) return state.status;
+    return {
+      ...state.status, ...state.listsDraft,
+      config: { ...state.status.config, mode: state.listsBaseline.mode, allowSystemApps: state.listsBaseline.allowSystemApps },
+    };
+  }
+
+  function isListsEditingLocked() {
+    return !state.listsBaseline || state.applyingLists || Boolean(listsInfo().error);
+  }
+
+  function setListsNotice(message = '', tone = 'neutral') {
+    state.listsNotice = message;
+    state.listsNoticeTone = tone;
+    renderListsActions();
+  }
+
+  function renderPendingLists() {
+    if (!els.listsPending) return;
+    const changes = [];
+    if (state.listsBaseline && state.listsDraft) {
+      for (const key of ['whitelist', 'blacklist']) {
+        const before = new Set(state.listsBaseline[key]);
+        const after = new Set(state.listsDraft[key]);
+        for (const pkg of before) if (!after.has(pkg)) changes.push([key, pkg, false]);
+        for (const pkg of after) if (!before.has(pkg)) changes.push([key, pkg, true]);
+      }
+    }
+    const signature = JSON.stringify(changes);
+    if (signature !== state.lastListsPendingSig) {
+      state.lastListsPendingSig = signature;
+      els.listsPending.hidden = changes.length === 0;
+      const frag = doc.createDocumentFragment();
+      for (const [key, pkg, selected] of changes) {
+        const row = createEl(doc, 'div', 'lists-pending-row');
+        const copy = createEl(doc, 'div', 'lists-pending-copy');
+        copy.appendChild(createEl(doc, 'strong', '', `${key === 'whitelist' ? '白名单' : '黑名单'} · ${selected ? '加入' : '移出'}`));
+        copy.appendChild(createEl(doc, 'span', 'mono', pkg));
+        const undo = createEl(doc, 'button', 'btn btn-tonal btn-sm', '撤销');
+        undo.type = 'button';
+        undo.dataset.listKey = key;
+        undo.dataset.pkg = pkg;
+        undo.dataset.undoSelected = String(!selected);
+        undo.setAttribute('aria-label', `撤销${selected ? '加入' : '移出'}${key === 'whitelist' ? '白名单' : '黑名单'} ${pkg}`);
+        row.appendChild(copy);
+        row.appendChild(undo);
+        frag.appendChild(row);
+      }
+      els.listsPending.replaceChildren(frag);
+    }
+    const editingLocked = isListsEditingLocked();
+    for (const button of els.listsPending.querySelectorAll('[data-undo-selected]')) {
+      button.disabled = editingLocked;
+    }
+  }
+
+  function renderListsActions() {
+    const info = listsInfo();
+    if (els.listsDraftState) {
+      els.listsDraftState.textContent = state.applyingLists ? '正在保存名单…'
+        : !state.listsBaseline ? '正在读取名单…'
+          : info.error ? '名单超出批量编辑上限'
+            : state.listsConflict ? '名单或工作模式已变化，请刷新'
+              : info.dirtyCount > 0 ? `${info.dirtyCount} 项未应用更改` : '名单与设备一致';
+    }
+    if (els.listsDraftHint) {
+      const mode = state.listsBaseline?.mode === 'blacklist' ? '黑名单' : '白名单';
+      els.listsDraftHint.textContent = info.error || (state.listsConflict
+        ? '草稿已保留。请在本页刷新并确认最新名单与工作模式，再重新选择。策略草稿不会被替换。'
+        : info.dirtyCount > 0
+          ? `按已应用的${mode}模式暂存；应用开关与手动添加会一起保存。关闭页面会丢失未应用更改。`
+          : '应用开关与手动添加先暂存，点击“应用更改”后统一保存。关闭页面会丢失未应用更改。');
+    }
+    if (els.applyListsBtn) {
+      els.applyListsBtn.disabled = !state.listsBaseline || Boolean(info.error) || info.dirtyCount === 0 || state.listsConflict
+        || state.applyingLists || state.applyingConfig || state.refreshingLists || state.refreshingConfig || state.busy;
+      els.applyListsBtn.textContent = state.applyingLists ? '保存中…' : '应用更改';
+    }
+    if (els.refreshListsBtn) {
+      els.refreshListsBtn.disabled = isUiLocked();
+      els.refreshListsBtn.textContent = state.listsRefreshArmed ? '确认刷新' : '刷新';
+    }
+    if (els.cancelListsRefreshBtn) {
+      els.cancelListsRefreshBtn.hidden = !state.listsRefreshArmed;
+      els.cancelListsRefreshBtn.disabled = state.refreshingLists;
+    }
+    if (els.listsRefreshHint) els.listsRefreshHint.hidden = !state.listsRefreshArmed;
+    renderPendingLists();
+    if (els.listsActionMessage) {
+      els.listsActionMessage.textContent = state.listsNotice;
+      els.listsActionMessage.hidden = !state.listsNotice;
+      els.listsActionMessage.dataset.tone = state.listsNoticeTone;
+    }
+  }
+
+  function resetListsRefreshArm() {
+    state.listsRefreshArmed = false;
+    clearTimeout(listsRefreshArmTimer);
+    listsRefreshArmTimer = null;
+    renderListsActions();
+  }
+
+  function stageListEntry(listKey, pkg, selected) {
+    if (isListsEditingLocked() || !['whitelist', 'blacklist'].includes(listKey) || !isValidPackageName(pkg)) return false;
+    const entries = new Set(state.listsDraft[listKey]);
+    if (entries.has(pkg) === selected) return true;
+    if (selected) entries.add(pkg); else entries.delete(pkg);
+    try {
+      state.listsDraft = validateLists({ ...state.listsDraft, [listKey]: [...entries] });
+    } catch (error) {
+      setListsNotice(error.message, 'bad');
+      return false;
+    }
+    state.listsDraftVersion += 1;
+    resetListsRefreshArm();
+    if (!state.listsConflict) setListsNotice('');
+    renderApps(true);
+    updateControlsAvailability();
+    return true;
+  }
+
+  function acceptListsStatus(data, { replaceLists = false, listsDraftVersion } = {}) {
+    const incoming = listsFromStatus(data);
+    const canReplace = replaceLists && listsDraftVersion === state.listsDraftVersion;
+    if (!state.listsBaseline || canReplace
+        || (listsInfo().dirtyCount === 0 && !state.applyingLists && !state.listsConflict)) {
+      state.listsBaseline = incoming;
+      state.listsDraft = validateLists({ whitelist: incoming.whitelist, blacklist: incoming.blacklist }, { bounded: false });
+      if (canReplace) state.listsConflict = false;
+    } else if (state.listsBaseline.mode !== incoming.mode
+        || state.listsBaseline.allowSystemApps !== incoming.allowSystemApps) {
+      state.listsConflict = true;
+      setListsNotice('已应用的工作模式或系统应用权限已变化，名单草稿已保留。请在名单页刷新后重新选择。', 'bad');
+    }
+  }
+
+  function acceptStatus(data, { replaceDraft = false, draftVersion, commitSeq, replaceLists = false, listsDraftVersion, listsCommitSeq } = {}) {
     let incoming = { ...data, ...validateConfigSnapshot(data) };
-    // A status read started before a confirmed save must not undo its snapshot.
+    // A status read started before a confirmed save must not undo that page's snapshot.
     if (commitSeq !== state.policyCommitSeq && state.status) {
       incoming = { ...incoming, config: state.status.config, configRevision: state.status.configRevision };
+    }
+    if (listsCommitSeq !== state.listsCommitSeq && state.status) {
+      incoming = { ...incoming, whitelist: state.status.whitelist, blacklist: state.status.blacklist };
     }
     const canReplace = replaceDraft && draftVersion === state.draftVersion;
     const clean = draftInfo().dirtyCount === 0;
@@ -834,8 +1011,82 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
       state.baseConfigRevision = incoming.configRevision;
       if (canReplace) state.configConflict = false;
     }
+    acceptListsStatus(incoming, { replaceLists, listsDraftVersion });
     state.status = incoming;
     return incoming;
+  }
+
+  async function requestListsRefresh() {
+    if (destroyed || isUiLocked()) return;
+    if (listsInfo().dirtyCount > 0 && !state.listsRefreshArmed) {
+      state.listsRefreshArmed = true;
+      clearTimeout(listsRefreshArmTimer);
+      listsRefreshArmTimer = setTimeout(resetListsRefreshArm, options.refreshConfirmMs || 5000);
+      renderListsActions();
+      return;
+    }
+    const version = state.listsDraftVersion;
+    resetListsRefreshArm();
+    state.refreshingLists = true;
+    updateControlsAvailability();
+    let refreshed = false;
+    try {
+      refreshed = await syncStatus({ replaceLists: true, listsDraftVersion: version, throwOnError: true });
+      if (refreshed) {
+        setListsNotice(version === state.listsDraftVersion
+          ? '已从设备重新读取名单' : '设备状态已刷新，刷新期间的新编辑已保留', 'ok');
+      }
+    } catch (error) {
+      setListsNotice(`刷新失败，未应用更改已保留：${error?.message || '读取名单失败'}`, 'bad');
+    } finally {
+      state.refreshingLists = false;
+      updateControlsAvailability();
+    }
+    if (refreshed && !destroyed) void loadAppsList({ silent: true, refreshMeta: true });
+  }
+
+  async function applyListsDraft() {
+    if (destroyed || !state.listsBaseline || listsInfo().dirtyCount === 0 || state.listsConflict
+        || state.applyingLists || state.applyingConfig || state.refreshingLists || state.refreshingConfig || state.busy) return;
+    const baseline = validateListsSnapshot(state.listsBaseline);
+    const desired = validateLists(state.listsDraft);
+    resetListsRefreshArm();
+    state.applyingLists = true;
+    setListsNotice('正在保存名单…');
+    updateControlsAvailability();
+    let saved = false;
+    try {
+      const result = await apiCall('apply-lists', baseline, desired);
+      if (destroyed) return;
+      const snapshot = validateListsSnapshot(result);
+      if (result.ok !== true || typeof result.changed !== 'boolean'
+          || snapshot.mode !== baseline.mode || snapshot.allowSystemApps !== baseline.allowSystemApps
+          || JSON.stringify([snapshot.whitelist, snapshot.blacklist]) !== JSON.stringify([desired.whitelist, desired.blacklist])) {
+        throw new Error('模块未确认所选名单保存成功');
+      }
+      state.listsCommitSeq += 1;
+      state.listsBaseline = snapshot;
+      state.listsDraft = validateLists({ whitelist: snapshot.whitelist, blacklist: snapshot.blacklist });
+      state.listsConflict = false;
+      state.status = { ...state.status, whitelist: snapshot.whitelist, blacklist: snapshot.blacklist };
+      saved = true;
+      setListsNotice(result.changed ? '名单已保存' : '名单已与设备一致', 'ok');
+      renderAll(state.status);
+    } catch (error) {
+      if (destroyed) return;
+      if (error?.code === 'LISTS_CONFLICT') {
+        state.listsConflict = true;
+        setListsNotice('设备名单或工作模式已变化，草稿已保留。请在本页刷新确认最新名单后重新选择。', 'bad');
+      } else if (error?.code === 'LOCK_BUSY') {
+        setListsNotice('模块正在处理其他操作，更改已保留。请稍后重新应用。', 'bad');
+      } else {
+        setListsNotice(`未确认名单保存成功，草稿已保留：${error?.message || '操作失败'}`, 'bad');
+      }
+    } finally {
+      state.applyingLists = false;
+      updateControlsAvailability();
+    }
+    if (saved && !destroyed) void syncStatus({ silent: true });
   }
 
   async function requestConfigRefresh() {
@@ -869,7 +1120,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
 
   async function applyConfigDraft() {
     const info = draftInfo();
-    if (destroyed || state.applyingConfig || state.refreshingConfig || state.busy
+    if (destroyed || state.applyingConfig || state.applyingLists || state.refreshingConfig || state.refreshingLists || state.busy
         || state.configConflict || !info.config || info.dirtyCount === 0) return;
     const desired = { ...info.config };
     const revision = state.baseConfigRevision;
@@ -890,6 +1141,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
       state.baseConfigRevision = snapshot.configRevision;
       state.configConflict = false;
       state.status = { ...state.status, ...snapshot };
+      acceptListsStatus(state.status);
       if (!previous.allowSystemApps && snapshot.config.allowSystemApps && !state.showSystemApps) {
         state.showSystemApps = true;
         saveShowSystemPref(true);
@@ -924,13 +1176,14 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
   }
 
   function isUiLocked() {
-    return state.busy || state.applyingConfig || state.refreshingConfig || state.syncInFlight || state.appsLoading;
+    return state.busy || state.applyingConfig || state.applyingLists || state.refreshingConfig || state.refreshingLists || state.syncInFlight || state.appsLoading;
   }
 
   function updateControlsAvailability() {
     const ready = Boolean(state.status);
     const locked = isUiLocked();
     const configLocked = !ready || state.applyingConfig;
+    const listsLocked = isListsEditingLocked();
     const running = Boolean(state.status?.daemon?.running);
     const disabled = Boolean(state.status?.daemon?.disabled);
 
@@ -940,16 +1193,14 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     els.btnStart.disabled = !ready || locked || running || disabled;
     els.btnPause.disabled = !ready || locked || !running || disabled;
     els.reloadAppsBtn.disabled = !ready || locked;
-    if (els.manualPkgList) els.manualPkgList.disabled = !ready || locked;
-    els.manualPkgInput.disabled = !ready || locked;
-    els.manualPkgAdd.disabled = !ready || locked;
+    if (els.manualPkgList) els.manualPkgList.disabled = listsLocked;
+    els.manualPkgInput.disabled = listsLocked;
+    els.manualPkgAdd.disabled = listsLocked;
     els.clearLogsBtn.disabled = !ready || locked;
-    if (els.quickDelayInput) els.quickDelayInput.disabled = configLocked;
-    if (els.quickSaveDelay) els.quickSaveDelay.disabled = configLocked;
-    if (els.toggleShowSystem) els.toggleShowSystem.disabled = !ready || locked;
-    if (els.btnAppsMenu) els.btnAppsMenu.disabled = !ready || locked;
-    if (els.menuShowSystem) els.menuShowSystem.disabled = !ready || locked;
-    if (els.menuReverseOrder) els.menuReverseOrder.disabled = !ready || locked;
+    if (els.toggleShowSystem) els.toggleShowSystem.disabled = !ready;
+    if (els.btnAppsMenu) els.btnAppsMenu.disabled = !ready;
+    if (els.menuShowSystem) els.menuShowSystem.disabled = !ready;
+    if (els.menuReverseOrder) els.menuReverseOrder.disabled = !ready;
     els.delayInput.disabled = configLocked;
     if (els.saveDelayBtn) els.saveDelayBtn.disabled = configLocked;
     for (const c of els.delayPresetBtns) c.disabled = configLocked;
@@ -963,9 +1214,10 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     if (loadMoreBtn) loadMoreBtn.disabled = locked;
 
     for (const sw of els.appsList.querySelectorAll('.switch')) {
-      sw.disabled = locked || sw.dataset.lockedDisabled === '1';
+      sw.disabled = listsLocked || sw.dataset.lockedDisabled === '1';
     }
     renderConfigActions();
+    renderListsActions();
   }
 
   function switchTab(panelId) {
@@ -1035,38 +1287,30 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     els.activeModeFoot.textContent = `模式: ${isWhitelist ? '白名单放行' : '黑名单强停'}${fgLabel}`;
     els.updatedAt.textContent = state.lastSyncSec > 0 ? `同步于 ${formatClock(state.lastSyncSec)}` : '已同步';
 
-    els.appsListTitle.textContent = isWhitelist ? '白名单豁免范围' : '黑名单强停范围';
-    els.appsModeHint.textContent = isWhitelist
-      ? config.allowSystemApps
+    const listConfig = state.listsBaseline || config;
+    const listWhitelist = listConfig.mode === 'whitelist';
+    els.appsListTitle.textContent = listWhitelist ? '白名单豁免范围' : '黑名单强停范围';
+    els.appsModeHint.textContent = listWhitelist
+      ? listConfig.allowSystemApps
         ? '白名单模式：勾选保护第三方应用；非核心系统应用可勾选加入黑名单强停。'
         : '白名单模式：开启开关的应用划卡放行，其余第三方应用划卡后自动强停。'
       : '黑名单模式：仅勾选加入黑名单的应用会在划卡后被强停，其余应用保留。';
 
-    if (els.manualPkgList && state.lastSyncedMode !== config.mode) {
-      els.manualPkgList.value = config.mode;
-      state.lastSyncedMode = config.mode;
+    if (els.manualPkgList && state.lastSyncedMode !== listConfig.mode) {
+      els.manualPkgList.value = listConfig.mode;
+      state.lastSyncedMode = listConfig.mode;
     }
   }
 
   function renderPolicy(data) {
     const { daemon } = data;
     const config = state.configDraft || makeConfigDraft(data.config);
-    if (els.quickConfigSummary) {
-      const modeText = config.mode === 'whitelist' ? '白名单' : '黑名单';
-      const audioText = config.skipActiveAudio ? '音频豁免' : '不跳过音频';
-      const sysText = config.allowSystemApps ? ' · 允许强停系统' : '';
-      const draftMark = draftInfo().dirtyCount > 0 ? ' · 未应用' : '';
-      els.quickConfigSummary.textContent = `${modeText} · ${config.delayMs || '—'}ms · ${audioText}${sysText}${draftMark}`;
-    }
     for (const b of els.modeSegBtns) {
       const active = b.dataset.modeOption === config.mode;
       b.classList.toggle('is-active', active);
       b.setAttribute('aria-pressed', active ? 'true' : 'false');
     }
     if (els.delayInput.value !== config.delayMs) els.delayInput.value = config.delayMs;
-    if (els.quickDelayInput && els.quickDelayInput.value !== config.delayMs) {
-      els.quickDelayInput.value = config.delayMs;
-    }
     for (const c of els.delayPresetBtns) {
       const active = c.dataset.delay === config.delayMs;
       c.classList.toggle('is-active', active);
@@ -1138,9 +1382,10 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
   }
 
   function renderApps(force = false) {
-    const mode = state.status?.config?.mode || 'whitelist';
-    const allowSys = Boolean(state.status?.config?.allowSystemApps);
-    const reconciled = reconcileAppsWithStatus(state.appsData, state.status);
+    const viewStatus = listsViewStatus();
+    const mode = viewStatus?.config?.mode || 'whitelist';
+    const allowSys = Boolean(viewStatus?.config?.allowSystemApps);
+    const reconciled = reconcileAppsWithStatus(state.appsData, viewStatus);
     const totalSystemCount = reconciled.filter(a => !a.thirdParty).length;
 
     if (els.appsScopeBar) {
@@ -1187,6 +1432,8 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
           a.coreProtected,
           a.defaultLauncher,
           a.activeIme,
+          state.listsBaseline && ['whitelist', 'blacklist'].some(key =>
+            state.listsBaseline[key].includes(a.pkg) !== state.listsDraft[key].includes(a.pkg)),
           state.appLabels.get(a.pkg) || '',
           meta?.versionName || '',
           meta?.uid ?? '',
@@ -1205,7 +1452,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
       return;
     }
 
-    const lockedUi = isUiLocked();
+    const lockedUi = isListsEditingLocked();
     const canLoadKsuIcons = typeof globalThis.ksu !== 'undefined';
     const frag = doc.createDocumentFragment();
     for (const app of limit) {
@@ -1251,6 +1498,10 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
       }
 
       const badges = createEl(doc, 'div', 'pkg-badges');
+      if (state.listsBaseline && ['whitelist', 'blacklist'].some(key =>
+        state.listsBaseline[key].includes(app.pkg) !== state.listsDraft[key].includes(app.pkg))) {
+        badges.appendChild(createAppTag(doc, '未应用', 'warn'));
+      }
       badges.appendChild(createAppTag(doc, app.thirdParty ? '第三方' : '系统', app.thirdParty ? 'secondary' : 'neutral'));
       if (meta?.uid !== null && meta?.uid !== undefined) {
         badges.appendChild(createAppTag(doc, `UID ${meta.uid}`, 'neutral'));
@@ -1382,6 +1633,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     renderApps();
     renderHistoryAndLogs(data);
     renderConfigActions();
+    renderListsActions();
   }
 
   function startLabelEnrichment(appsList) {
@@ -1444,10 +1696,11 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     }
   }
 
-  async function syncStatus({ silent = false, withApps = false, refreshMeta = false, throwOnError = false, replaceDraft = false, draftVersion } = {}) {
+  async function syncStatus({ silent = false, withApps = false, refreshMeta = false, throwOnError = false, replaceDraft = false, draftVersion, replaceLists = false, listsDraftVersion } = {}) {
     if (destroyed || state.syncInFlight) return false;
-    if (silent && (state.busy || state.applyingConfig || state.refreshingConfig || state.appsLoading)) return false;
+    if (silent && (state.busy || state.applyingConfig || state.applyingLists || state.refreshingConfig || state.refreshingLists || state.appsLoading)) return false;
     const commitSeq = state.policyCommitSeq;
+    const listsCommitSeq = state.listsCommitSeq;
     state.syncInFlight = true;
     if (!silent) state.syncing = true;
     updateControlsAvailability();
@@ -1455,7 +1708,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     try {
       const data = await apiCall('status');
       if (destroyed) return false;
-      const accepted = acceptStatus(data, { replaceDraft, draftVersion, commitSeq });
+      const accepted = acceptStatus(data, { replaceDraft, draftVersion, commitSeq, replaceLists, listsDraftVersion, listsCommitSeq });
       state.lastSyncSec = nowFn();
       setError('');
       renderAll(accepted);
@@ -1536,10 +1789,20 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     });
   }
 
-  els.refreshBtn.addEventListener('click', requestConfigRefresh);
+  els.refreshBtn.addEventListener('click', () => {
+    if (!isUiLocked()) void syncStatus({ withApps: true, refreshMeta: true });
+  });
   els.refreshConfigBtn?.addEventListener('click', requestConfigRefresh);
   els.cancelConfigRefreshBtn?.addEventListener('click', resetConfigRefreshArm);
   els.applyConfigBtn?.addEventListener('click', applyConfigDraft);
+  els.refreshListsBtn?.addEventListener('click', requestListsRefresh);
+  els.cancelListsRefreshBtn?.addEventListener('click', resetListsRefreshArm);
+  els.applyListsBtn?.addEventListener('click', applyListsDraft);
+  els.listsPending?.addEventListener('click', event => {
+    const button = event.target?.closest?.('[data-undo-selected]');
+    if (!button || button.disabled) return;
+    stageListEntry(button.dataset.listKey, button.dataset.pkg, button.dataset.undoSelected === 'true');
+  });
   els.reloadAppsBtn.addEventListener('click', () => {
     setMenuOpen(false);
     loadAppsList({ silent: false, refreshMeta: true });
@@ -1550,30 +1813,21 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
   );
   els.btnRestartDaemon.addEventListener('click', () => runAction(() => apiCall('restart-daemon'), '守护进程已重启'));
 
-  if (els.toggleQuickConfig && els.quickConfigBody) {
-    els.toggleQuickConfig.addEventListener('click', () => {
-      state.quickConfigExpanded = !state.quickConfigExpanded;
-      els.quickConfigBody.hidden = !state.quickConfigExpanded;
-      els.toggleQuickConfig.setAttribute('aria-expanded', state.quickConfigExpanded ? 'true' : 'false');
-      els.toggleQuickConfig.textContent = state.quickConfigExpanded ? '收起' : '展开';
-    });
-  }
-
   if (els.toggleShowSystem) {
     els.toggleShowSystem.addEventListener('click', () => {
-      if (!state.status || isUiLocked()) return;
+      if (!state.status) return;
       setShowSystemApps(!state.showSystemApps, { announce: true });
     });
   }
   if (els.btnRevealSystem) {
     els.btnRevealSystem.addEventListener('click', () => {
-      if (!state.status || isUiLocked()) return;
+      if (!state.status) return;
       setShowSystemApps(true, { announce: true });
     });
   }
   if (els.menuShowSystem) {
     els.menuShowSystem.addEventListener('click', () => {
-      if (!state.status || isUiLocked()) return;
+      if (!state.status) return;
       setShowSystemApps(!state.showSystemApps, { announce: true });
     });
   }
@@ -1606,7 +1860,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
   if (els.btnAppsMenu && els.appsOptionsMenu) {
     els.btnAppsMenu.addEventListener('click', ev => {
       ev.stopPropagation?.();
-      if (isUiLocked()) return;
+      if (!state.status) return;
       setMenuOpen(!state.menuOpen);
     });
   }
@@ -1653,9 +1907,9 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     });
   }
 
-  els.manualPkgForm.addEventListener('submit', async ev => {
+  els.manualPkgForm.addEventListener('submit', ev => {
     ev.preventDefault();
-    if (!state.status || isUiLocked()) return;
+    if (!state.status || isListsEditingLocked()) return;
     const pkg = els.manualPkgInput.value.trim();
     if (!isValidPackageName(pkg)) {
       showToast('请输入合法的 Android 包名（如 com.tencent.mm）', 'error');
@@ -1672,16 +1926,18 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     const selectedList = els.manualPkgList?.value;
     const targetList = ['whitelist', 'blacklist'].includes(selectedList)
       ? selectedList
-      : (state.status?.config?.mode || 'whitelist');
-    const res = await runAction(() => apiCall('list-add', targetList, pkg), `已添加 ${pkg}`, true);
-    if (res) els.manualPkgInput.value = '';
+      : (state.listsBaseline?.mode || 'whitelist');
+    if (stageListEntry(targetList, pkg, true)) {
+      els.manualPkgInput.value = '';
+      showToast(`已暂存 ${pkg}，点击底部“应用更改”后保存`);
+    }
   });
 
   els.appsList.addEventListener('click', ev => {
     const directSw = ev.target?.closest?.('.switch');
     const card = directSw ? null : ev.target?.closest?.('.app-card');
     const sw = directSw || card?.querySelector?.('.switch') || null;
-    if (!sw || isUiLocked()) return;
+    if (!sw || isListsEditingLocked()) return;
     if (sw.disabled) {
       if (sw.dataset.lockedReason === 'protected') {
         showToast('该应用受核心/桌面/输入法保护，不可强停', 'error');
@@ -1692,11 +1948,8 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     }
     const pkg = sw.dataset.pkg;
     const listKey = sw.dataset.listKey || 'whitelist';
-    // Send the displayed target state, so a late successful command cannot be
-    // reversed when the user retries after an ambiguous bridge timeout.
-    const cmd = sw.dataset.actionMode === 'remove' ? 'list-remove' : 'list-add';
     if (!pkg) return;
-    runAction(() => apiCall(cmd, listKey, pkg), `已更新 ${pkg}`, true);
+    stageListEntry(listKey, pkg, sw.dataset.actionMode !== 'remove');
   });
 
   for (const button of els.modeSegBtns) {
@@ -1710,19 +1963,13 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     if (!input) return;
     updateConfigDraft('delayMs', input.value);
   }
-  for (const input of [els.delayInput, els.quickDelayInput]) {
+  for (const input of [els.delayInput]) {
     input?.addEventListener('input', () => stageDelay(input));
     input?.addEventListener('change', () => stageDelay(input));
   }
   els.delayForm.addEventListener('submit', event => {
     event.preventDefault();
     stageDelay(els.delayInput);
-    const info = draftInfo();
-    if (info.error) setConfigNotice(info.error, 'bad');
-  });
-  els.quickDelayForm?.addEventListener('submit', event => {
-    event.preventDefault();
-    stageDelay(els.quickDelayInput);
     const info = draftInfo();
     if (info.error) setConfigNotice(info.error, 'bad');
   });
@@ -1890,6 +2137,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
       stopPolling();
       clearTimeout(clearArmTimer);
       clearTimeout(configRefreshArmTimer);
+      clearTimeout(listsRefreshArmTimer);
       clearTimeout(toastTimer);
       clearTimeout(appSearchTimer);
       clearTimeout(logSearchTimer);

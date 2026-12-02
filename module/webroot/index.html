@@ -34,7 +34,7 @@
               <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
             </svg>
           </button>
-          <button id="refresh" class="icon-btn" type="button" aria-label="刷新模块状态" title="刷新模块状态">
+          <button id="refresh" class="icon-btn" type="button" aria-label="刷新运行状态与应用信息（保留未应用更改）" title="刷新运行状态与应用信息（保留未应用更改）">
             <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
               <polyline points="21 3 21 9 15 9"></polyline>
@@ -46,20 +46,6 @@
 
     <main class="content">
       <div id="error-banner" class="banner" data-tone="bad" role="alert" hidden></div>
-
-      <section id="config-actions" class="card config-actions" aria-label="策略配置更改">
-        <div class="config-actions-copy">
-          <strong id="config-draft-state" role="status" aria-live="polite">正在读取配置…</strong>
-          <p id="config-draft-hint" class="field-hint">六项策略先暂存，应用后保存；名单操作仍即时生效。关闭页面会丢失未应用更改。</p>
-        </div>
-        <div class="config-actions-buttons">
-          <button id="apply-config" class="btn btn-primary" type="button" disabled>应用更改</button>
-          <button id="refresh-config" class="btn btn-outline" type="button">刷新</button>
-          <button id="cancel-config-refresh" class="btn btn-tonal" type="button" hidden>保留更改</button>
-        </div>
-        <p id="config-refresh-hint" class="config-action-note" role="status" aria-live="polite" hidden>刷新将放弃未应用更改。请再次点击“确认刷新”，或选择“保留更改”；读取成功后才会替换草稿。</p>
-        <p id="config-action-message" class="config-action-note" role="status" aria-live="polite" hidden></p>
-      </section>
 
       <section id="panel-apps" class="panel tab-panel" role="tabpanel" aria-labelledby="tab-apps">
         <div id="hero-card" class="hero-card home-card" data-tone="muted" aria-label="守护状态总览">
@@ -101,62 +87,6 @@
           <div class="console-foot">
             <span id="active-mode-foot">模式: —</span>
             <span id="updated-at" class="mono">尚未同步</span>
-          </div>
-        </div>
-
-        <div id="quick-config-card" class="card quick-config-card" aria-label="划卡即停配置">
-          <div class="section-head quick-config-head">
-            <div class="quick-config-title-wrap">
-              <h2>划卡即停配置</h2>
-              <span id="quick-config-summary" class="quick-config-summary mono">读取配置中…</span>
-            </div>
-            <button id="toggle-quick-config" class="chip chip-sm" type="button" aria-expanded="true" aria-controls="quick-config-body">收起</button>
-          </div>
-
-          <div id="quick-config-body" class="quick-config-body">
-            <div class="mode-seg" role="group" aria-label="工作模式选择">
-              <button type="button" class="mode-seg-btn is-active" data-mode-option="whitelist" aria-pressed="true" disabled>白名单模式（其余全停）</button>
-              <button type="button" class="mode-seg-btn" data-mode-option="blacklist" aria-pressed="false" disabled>黑名单模式（仅停选中）</button>
-            </div>
-
-            <div class="quick-delay-block">
-              <div class="quick-subhead">
-                <span class="field-title">划卡防抖延迟 (ms)</span>
-                <span class="small muted">二次确认不在前台后强停</span>
-              </div>
-              <div class="chip-row" role="group" aria-label="常用延迟预设">
-                <button class="chip chip-btn" type="button" data-delay="300" aria-pressed="false" disabled>300ms</button>
-                <button class="chip chip-btn" type="button" data-delay="500" aria-pressed="false" disabled>500ms</button>
-                <button class="chip chip-btn is-active" type="button" data-delay="800" aria-pressed="true" disabled>800ms</button>
-                <button class="chip chip-btn" type="button" data-delay="1500" aria-pressed="false" disabled>1.5s</button>
-                <button class="chip chip-btn" type="button" data-delay="3000" aria-pressed="false" disabled>3s</button>
-              </div>
-              <form id="quick-delay-form" class="interval-input-row">
-                <input id="quick-delay-input" class="num-input num-input-sm mono" name="quick-delay" type="number" inputmode="numeric" min="100" max="30000" step="1" placeholder="800" aria-label="快捷防抖延迟毫秒数" required disabled>
-              </form>
-            </div>
-
-            <div class="quick-switch-list">
-              <div class="setting-row setting-row-compact">
-                <div class="setting-text">
-                  <div class="setting-title">播放音频时跳过强停</div>
-                  <p class="setting-desc">音频输出或媒体会话播放中自动豁免。</p>
-                </div>
-                <button id="quick-switch-skip-audio" class="switch config-switch" type="button" role="switch" data-config-key="SKIP_ACTIVE_AUDIO" aria-checked="true" aria-label="播放音频时跳过强停" disabled>
-                  <span class="switch-track"><span class="switch-thumb"></span></span>
-                </button>
-              </div>
-
-              <div class="setting-row setting-row-compact">
-                <div class="setting-text">
-                  <div class="setting-title">允许强停黑名单系统应用</div>
-                  <p class="setting-desc">开启后可对非核心系统应用勾选加入黑名单强停。</p>
-                </div>
-                <button id="quick-switch-allow-system" class="switch config-switch" type="button" role="switch" data-config-key="ALLOW_SYSTEM_APPS" aria-checked="false" aria-label="允许强停黑名单系统应用" disabled>
-                  <span class="switch-track"><span class="switch-thumb"></span></span>
-                </button>
-              </div>
-            </div>
           </div>
         </div>
 
@@ -253,6 +183,22 @@
           <div class="card empty-state">正在读取已安装应用列表…</div>
         </div>
         <div id="apps-pagination" class="apps-pagination" hidden></div>
+
+        <section id="lists-actions" class="card config-actions" aria-label="应用名单更改">
+          <div class="config-actions-copy">
+            <strong id="lists-draft-state" role="status" aria-live="polite">正在读取名单…</strong>
+            <p id="lists-draft-hint" class="field-hint">应用开关与手动添加先暂存，点击“应用更改”后统一保存。关闭页面会丢失未应用更改。</p>
+          </div>
+          <div id="lists-pending" class="lists-pending" aria-label="待应用的名单更改" hidden></div>
+          <div class="config-actions-buttons">
+            <button id="apply-lists" class="btn btn-primary" type="button" disabled>应用更改</button>
+            <button id="refresh-lists" class="btn btn-outline" type="button">刷新</button>
+            <button id="cancel-lists-refresh" class="btn btn-tonal" type="button" hidden>保留更改</button>
+          </div>
+          <p id="lists-refresh-hint" class="config-action-note" role="status" aria-live="polite" hidden>刷新将放弃本页未应用更改。请再次点击“确认刷新”，或选择“保留更改”；读取成功后才会替换草稿。</p>
+          <p id="lists-action-message" class="config-action-note" role="status" aria-live="polite" hidden></p>
+        </section>
+
       </section>
 
       <section id="panel-logs" class="panel tab-panel" role="tabpanel" aria-labelledby="tab-logs" hidden>
@@ -421,6 +367,20 @@
           </div>
           <span id="reset-hint" class="recover-hint" role="status" aria-live="polite" hidden>默认值只填入草稿，点击“应用更改”后保存</span>
         </div>
+
+        <section id="config-actions" class="card config-actions" aria-label="策略配置更改">
+          <div class="config-actions-copy">
+            <strong id="config-draft-state" role="status" aria-live="polite">正在读取配置…</strong>
+            <p id="config-draft-hint" class="field-hint">策略修改先暂存，点击“应用更改”后保存。名单草稿独立保留；关闭页面会丢失未应用更改。</p>
+          </div>
+          <div class="config-actions-buttons">
+            <button id="apply-config" class="btn btn-primary" type="button" disabled>应用更改</button>
+            <button id="refresh-config" class="btn btn-outline" type="button">刷新</button>
+            <button id="cancel-config-refresh" class="btn btn-tonal" type="button" hidden>保留更改</button>
+          </div>
+          <p id="config-refresh-hint" class="config-action-note" role="status" aria-live="polite" hidden>刷新将放弃本页未应用更改。请再次点击“确认刷新”，或选择“保留更改”；读取成功后才会替换草稿。</p>
+          <p id="config-action-message" class="config-action-note" role="status" aria-live="polite" hidden></p>
+        </section>
 
         <footer class="foot">
           <p>事件驱动原生守护 · 零轮询低功耗 · 兼容 Magisk / KernelSU / APatch</p>

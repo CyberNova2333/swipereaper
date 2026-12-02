@@ -41,6 +41,16 @@ if [ "${1:-}" = apply-config ]; then
         || fail_json "配置值无效，请检查模式、延迟、布尔值及日志级别" INVALID_ARGUMENT
 fi
 
+if [ "${1:-}" = apply-lists ]; then
+    [ "$#" -eq 7 ] || fail_json "批量名单参数数量错误" INVALID_ARGUMENT
+    case "$2" in whitelist|blacklist) : ;; *) fail_json "名单模式无效" INVALID_ARGUMENT ;; esac
+    case "$3" in true|false) : ;; *) fail_json "系统应用策略无效" INVALID_ARGUMENT ;; esac
+    if ! sr_valid_list_csv "$4" || ! sr_valid_list_csv "$5" \
+        || ! sr_valid_list_csv "$6" || ! sr_valid_list_csv "$7"; then
+        fail_json "名单须为排序且不重复的有效包名，每份最多 1024 项及 16384 字节" INVALID_ARGUMENT
+    fi
+fi
+
 sr_ensure_state_dir || fail_json "初始化配置目录失败"
 
 emit_config_snapshot() {
@@ -58,6 +68,74 @@ emit_apply_config_result() {
     printf '{"ok":true,"changed":%s,' "$1"
     emit_config_snapshot
     printf '}\n'
+}
+
+acquire_policy_lock() {
+    if ! sr_lock_acquire; then
+        if [ "$_SR_LISTS_RECOVERY_FAILED" = 1 ]; then
+            fail_json "上次名单提交未完成且恢复失败，旧名单已保留，请检查存储状态" LISTS_RECOVERY_FAILED
+        fi
+        fail_json "模块正在处理其他操作，请稍后重试" LOCK_BUSY
+    fi
+}
+
+read_policy_snapshot() {
+    acquire_policy_lock
+    sr_read_config_snapshot || { sr_lock_release; fail_json "读取配置失败，请稍后重试" CONFIG_READ_FAILED; }
+    sr_read_lists_snapshot || { sr_lock_release; fail_json "读取名单失败，未修改名单" LISTS_READ_FAILED; }
+    sr_lock_release
+}
+
+emit_list_csv() {
+    [ -n "$1" ] || return 0
+    printf '%s\n' "$1" | tr ',' '\n' | emit_json_string_array_lines
+}
+
+emit_lists_snapshot() {
+    printf '"mode":'
+    sr_json_quote "$_SR_CONFIG_MODE"
+    printf ',"allowSystemApps":%s,"whitelist":[' "$_SR_CONFIG_SYSTEM"
+    emit_list_csv "$_SR_LIST_WHITE"
+    printf '],"blacklist":['
+    emit_list_csv "$_SR_LIST_BLACK"
+    printf ']'
+}
+
+emit_lists_conflict() {
+    sr_lock_release
+    printf '{"ok":false,"code":"LISTS_CONFLICT","message":'
+    sr_json_quote "名单或工作模式已被其他操作修改，请刷新后重新应用；未覆盖现有名单"
+    printf ','
+    emit_lists_snapshot
+    printf '}\n'
+    exit 1
+}
+
+lists_have_additions() {
+    _list_old=,$1,
+    _list_rest=$2
+    while [ -n "$_list_rest" ]; do
+        case "$_list_rest" in
+            *,*) _list_pkg=${_list_rest%%,*}; _list_rest=${_list_rest#*,} ;;
+            *) _list_pkg=$_list_rest; _list_rest='' ;;
+        esac
+        case "$_list_old" in *",$_list_pkg,"*) : ;; *) return 0 ;; esac
+    done
+    return 1
+}
+
+check_lists_additions() {
+    _list_old=,$1,
+    _list_rest=$2
+    while [ -n "$_list_rest" ]; do
+        case "$_list_rest" in
+            *,*) _list_pkg=${_list_rest%%,*}; _list_rest=${_list_rest#*,} ;;
+            *) _list_pkg=$_list_rest; _list_rest='' ;;
+        esac
+        case "$_list_old" in *",$_list_pkg,"*) continue ;; esac
+        if sr_is_core_protected "$_list_pkg" || [ "$_list_pkg" = "$_lists_launcher" ]; then return 1; fi
+        case "$_lists_imes" in *"\"$_list_pkg\""*) return 1 ;; esac
+    done
 }
 
 emit_json_string_array_lines() {
@@ -170,7 +248,7 @@ emit_status() {
         _disabled=true
     fi
 
-    sr_read_config_snapshot || fail_json "读取配置失败，请稍后重试" CONFIG_READ_FAILED
+    read_policy_snapshot
 
     _stops=$(sr_read_state_field stopCount 0)
     case "$_stops" in ''|*[!0-9]*) _stops=0 ;; esac
@@ -206,9 +284,9 @@ emit_status() {
     emit_config_snapshot
 
     printf ',"whitelist":['
-    sr_list_entries "$STATE/whitelist.txt" | emit_json_string_array_lines
+    emit_list_csv "$_SR_LIST_WHITE"
     printf '],"blacklist":['
-    sr_list_entries "$STATE/blacklist.txt" | emit_json_string_array_lines
+    emit_list_csv "$_SR_LIST_BLACK"
     printf '],"history":['
     emit_history_json
     printf '],"logs":['
@@ -225,16 +303,16 @@ ensure_protection_query() {
 }
 
 emit_apps() {
-    _mode=$(sr_to_lower "$(sr_read_config_val MODE whitelist)")
-    case "$_mode" in whitelist|blacklist) : ;; *) _mode=whitelist ;; esac
-    _sysapps=$(sr_parse_bool "$(sr_read_config_val ALLOW_SYSTEM_APPS false)" false)
+    read_policy_snapshot
+    _mode=$_SR_CONFIG_MODE
+    _sysapps=$_SR_CONFIG_SYSTEM
 
     _launcher=$(sr_read_state_field protectedLauncher "")
     _imes_raw=$(emit_imes_json)
     ensure_protection_query
 
-    _wl_lines=$(sr_list_entries "$STATE/whitelist.txt")
-    _bl_lines=$(sr_list_entries "$STATE/blacklist.txt")
+    _wl_lines=$(printf '%s' "$_SR_LIST_WHITE" | tr ',' '\n')
+    _bl_lines=$(printf '%s' "$_SR_LIST_BLACK" | tr ',' '\n')
     _wl_pad="|$(printf '%s\n' "$_wl_lines" | tr '\n' '|')|"
     _bl_pad="|$(printf '%s\n' "$_bl_lines" | tr '\n' '|')|"
     _tp_raw=$(sr_run_query 4 "$PM_CMD" list packages -3 2>/dev/null) || fail_json "第三方应用查询失败或超时，请稍后重试"
@@ -397,6 +475,49 @@ case "$CMD" in
             emit_apply_config_result true
         fi
         ;;
+    apply-lists)
+        # Query slow protection metadata before taking the write lock.
+        # Dynamic guards use a fresh daemon snapshot below and at execution.
+        _sr_has_flock || fail_json "当前环境缺少 FD flock，无法安全批量应用名单" FLOCK_UNAVAILABLE
+        _lists_query_status=0
+        if lists_have_additions "$4" "$6" || lists_have_additions "$5" "$7"; then
+            sr_detect_hidden_magisk >/dev/null 2>&1 || _lists_query_status=$?
+        fi
+        acquire_policy_lock
+        sr_read_config_snapshot || { sr_lock_release; fail_json "读取配置失败，未修改名单" CONFIG_READ_FAILED; }
+        sr_read_lists_snapshot || { sr_lock_release; fail_json "读取名单失败，未修改名单" LISTS_READ_FAILED; }
+        if [ "$_SR_CONFIG_MODE" != "$2" ] || [ "$_SR_CONFIG_SYSTEM" != "$3" ]; then emit_lists_conflict; fi
+        _lists_changed=false
+        if [ "$_SR_LIST_WHITE" != "$6" ] || [ "$_SR_LIST_BLACK" != "$7" ]; then
+            if [ "$_SR_LIST_WHITE" != "$4" ] || [ "$_SR_LIST_BLACK" != "$5" ]; then emit_lists_conflict; fi
+            # An already-saved desired pair needs no fresh protection query.
+            if [ "$_lists_query_status" -eq 2 ]; then
+                sr_lock_release
+                fail_json "Root 管理器保护查询失败或超时，请稍后重试" PROTECTION_QUERY_FAILED
+            fi
+            _lists_launcher=$(sr_read_state_field protectedLauncher "")
+            _lists_imes=$(emit_imes_json)
+            if ! check_lists_additions "$4" "$6" || ! check_lists_additions "$5" "$7"; then
+                sr_lock_release
+                fail_json "受保护的系统核心、桌面、输入法或 Root 管理器不可加入名单" PROTECTED_PACKAGE
+            fi
+            if ! sr_write_lists_snapshot "$6" "$7"; then
+                sr_lock_release
+                if [ "$_SR_LISTS_RECOVERY_FAILED" = 1 ]; then
+                    fail_json "名单写入及恢复失败，守护继续使用保留的旧名单，请检查存储状态" LISTS_RECOVERY_FAILED
+                fi
+                fail_json "写入名单失败，原名单已保留" LISTS_WRITE_FAILED
+            fi
+            _SR_LIST_WHITE=$6
+            _SR_LIST_BLACK=$7
+            _lists_changed=true
+            sr_signal_daemon HUP 2>/dev/null || true
+        fi
+        sr_lock_release
+        printf '{"ok":true,"changed":%s,' "$_lists_changed"
+        emit_lists_snapshot
+        printf '}\n'
+        ;;
     set-config)
         [ "$#" -eq 3 ] || fail_json "参数数量错误"
         _key=$2
@@ -505,6 +626,6 @@ case "$CMD" in
         ok_json "已恢复默认策略配置"
         ;;
     *)
-        fail_json "支持的命令: status | apps | toggle-pause | set-paused | start-daemon | restart-daemon | apply-config | set-config | list-toggle | list-add | list-remove | clear-logs | reset-config"
+        fail_json "支持的命令: status | apps | toggle-pause | set-paused | start-daemon | restart-daemon | apply-config | apply-lists | set-config | list-toggle | list-add | list-remove | clear-logs | reset-config"
         ;;
 esac

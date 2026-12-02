@@ -32,6 +32,7 @@ const IN_NONBLOCK: i32 = 0x800;
 const IN_CLOEXEC: i32 = 0x80000;
 const IN_ATTRIB: u32 = 0x4;
 const IN_CLOSE_WRITE: u32 = 0x8;
+const IN_MOVED_FROM: u32 = 0x40;
 const IN_MOVED_TO: u32 = 0x80;
 const IN_CREATE: u32 = 0x100;
 const IN_DELETE: u32 = 0x200;
@@ -403,6 +404,7 @@ impl InotifyWatcher {
             return Err(io::Error::last_os_error());
         }
         let mask = IN_CLOSE_WRITE
+            | IN_MOVED_FROM
             | IN_MOVED_TO
             | IN_CREATE
             | IN_DELETE
@@ -1084,6 +1086,22 @@ mod tests {
             .unwrap();
         assert!(res2.inotify_hit, "config.conf should trigger reload");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inotify_observes_pending_directory_move_out_commit() {
+        let dir = std::env::temp_dir().join(format!("sr_ino_list_commit_{}", current_pid()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".lists.pending")).unwrap();
+        let watcher = InotifyWatcher::watch_dir(&dir).unwrap();
+        let mut fds = [-1i32; 2];
+        assert_eq!(unsafe { pipe2(fds.as_mut_ptr(), O_NONBLOCK_FLAG | O_CLOEXEC_FLAG) }, 0);
+        let wake = WakePipe { read_fd: fds[0], write_fd: fds[1] };
+        fs::rename(dir.join(".lists.pending"), dir.join(".lists.stage.done")).unwrap();
+        let event = watcher.wait_event_filtered(&wake, 100, &[".lists.pending"]).unwrap();
+        assert!(event.inotify_hit, "atomic pending move-out must trigger a reload without HUP");
+        assert!(!event.needs_rewatch);
         let _ = fs::remove_dir_all(&dir);
     }
 

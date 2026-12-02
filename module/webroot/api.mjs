@@ -111,6 +111,43 @@ export function validateConfigSnapshot(data) {
   return { config, configRevision: data.configRevision };
 }
 
+export function validateLists(lists, { bounded = true } = {}) {
+  if (!lists || typeof lists !== 'object' || Array.isArray(lists)
+      || Object.keys(lists).length !== 2
+      || !['whitelist', 'blacklist'].every(key => Object.prototype.hasOwnProperty.call(lists, key))) {
+    throw new Error('应用名单格式不正确');
+  }
+  const values = {};
+  for (const key of ['whitelist', 'blacklist']) {
+    const items = lists[key];
+    if (!Array.isArray(items)) throw new Error('应用名单格式不正确');
+    const length = items.length;
+    if (!Number.isInteger(length) || length < 0 || (bounded && length > 1024)) {
+      throw new Error('应用名单格式不正确，每份名单最多 1024 项');
+    }
+    // Read each slot once into an ordinary dense array. Array holes and values
+    // returned differently by getters cannot skip validation or reach the shell.
+    const copy = [];
+    for (let i = 0; i < length; i += 1) copy.push(items[i]);
+    if (!copy.every(isValidPackageName)) throw new Error('应用名单包含无效包名');
+    copy.sort();
+    if (new Set(copy).size !== copy.length || (bounded && copy.join(',').length > 16384)) {
+      throw new Error('应用名单含重复项或超过长度限制');
+    }
+    values[key] = copy;
+  }
+  return values;
+}
+
+export function validateListsSnapshot(data, options) {
+  const mode = data?.mode;
+  const allowSystemApps = data?.allowSystemApps;
+  if (!['whitelist', 'blacklist'].includes(mode) || typeof allowSystemApps !== 'boolean') {
+    throw new Error('名单策略快照格式不正确');
+  }
+  return { mode, allowSystemApps, ...validateLists({ whitelist: data.whitelist, blacklist: data.blacklist }, options) };
+}
+
 // Strict command allowlist: no free-form arguments reach the root shell bridge.
 export function buildCommand(command, args = []) {
   if (typeof command !== 'string' || !Array.isArray(args)) {
@@ -121,6 +158,21 @@ export function buildCommand(command, args = []) {
     const config = validateConfig(args[1]);
     // Fixed, strictly typed tokens only: no JSON or free-form shell argument.
     return `${CONTROL} apply-config ${revision} ${CONFIG_KEYS.map(key => String(config[key])).join(' ')}`;
+  }
+  if (command === 'apply-lists' && args.length === 2) {
+    const rawBase = args[0];
+    const keys = ['mode', 'allowSystemApps', 'whitelist', 'blacklist'];
+    if (!rawBase || typeof rawBase !== 'object' || Array.isArray(rawBase)
+        || Object.keys(rawBase).length !== keys.length
+        || !keys.every(key => Object.prototype.hasOwnProperty.call(rawBase, key))) {
+      throw new Error('名单基线格式不正确');
+    }
+    const base = validateListsSnapshot(rawBase);
+    const desired = validateLists(args[1]);
+    // Package validation excludes every shell metacharacter, including quotes.
+    // Quoting the canonical CSV also represents the empty list unambiguously.
+    const csv = items => `'${items.join(',')}'`;
+    return `${CONTROL} apply-lists ${base.mode} ${base.allowSystemApps} ${[base.whitelist, base.blacklist, desired.whitelist, desired.blacklist].map(csv).join(' ')}`;
   }
   if (VALID_SIMPLE_CMDS.has(command) && args.length === 0) {
     return `${CONTROL} ${command}`;
@@ -192,6 +244,7 @@ export function validateStatus(data) {
     throw new Error('模块状态格式不正确，请确认模块安装完整');
   }
   validateConfigSnapshot(data);
+  validateListsSnapshot({ ...data.config, whitelist: data.whitelist, blacklist: data.blacklist }, { bounded: false });
   return data;
 }
 
@@ -363,6 +416,9 @@ export function createApiClient(
       if (data.config !== undefined || data.configRevision !== undefined) {
         try { Object.assign(error, validateConfigSnapshot(data)); } catch { /* Keep the original error. */ }
       }
+      if (data.whitelist !== undefined || data.blacklist !== undefined) {
+        try { Object.assign(error, validateListsSnapshot(data)); } catch { /* Keep the original error. */ }
+      }
       throw error;
     }
     if (command === 'status') return validateStatus(data);
@@ -370,6 +426,10 @@ export function createApiClient(
     if (command === 'apply-config') {
       if (data.ok !== true || typeof data.changed !== 'boolean') throw new Error('模块未确认配置保存成功');
       return { ...data, ...validateConfigSnapshot(data) };
+    }
+    if (command === 'apply-lists') {
+      if (data.ok !== true || typeof data.changed !== 'boolean') throw new Error('模块未确认名单保存成功');
+      return { ...data, ...validateListsSnapshot(data) };
     }
     if (data.ok !== true) throw new Error('模块未确认操作成功');
     return data;

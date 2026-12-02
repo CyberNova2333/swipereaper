@@ -19,6 +19,11 @@
 | 历史重放门控 | 守护进程附着事件流初期跨越横幅和空白行、专门识别并跳过 `-T 1` 带出的重启前旧划卡事件的保护窗口，避免开机或重连瞬间误杀 | [事件流鉴权、防抖与保护机制](modules/event-stream-and-guard.md) |
 | 核心保护名单 | 由系统关键包、输入法、当前默认桌面与各类 Root/模块管理器构成的不可强停防线，即使被人工写入黑名单也会在运行前被强制豁免 | [事件流鉴权、防抖与保护机制](modules/event-stream-and-guard.md) |
 | 音频豁免 | 到期强停前综合音频配置与媒体会话状态判断应用是否正在播放声音，包含通过系统进程表将低版本 Android 的用户与进程号反查为包名 | [事件流鉴权、防抖与保护机制](modules/event-stream-and-guard.md) |
-| 双锁协同 | 控制脚本与守护进程之间通过操作互斥锁防止配置竞态、再通过共享 I/O 锁确保日志截断与历史清空互不覆盖的并发隔离设计 | [Root 生命周期脚本与 WebUI 桥接](modules/module-lifecycle-and-webui.md) |
+| 分用途锁协同 | `.ctl.lock` 串行化控制脚本，`.lists.lock` 只协调名单提交与守护读取，`io.lock` 协调日志/历史写入与清空；生命周期等待不占用名单读锁 | [Root 生命周期脚本与 WebUI 桥接](modules/module-lifecycle-and-webui.md) |
+| `.lists.lock` | 双名单保存和守护快照读取共用的短期文件锁，避免读取两份名单更新到一半的状态 | [Root 生命周期脚本与 WebUI 桥接](modules/module-lifecycle-and-webui.md) |
+| `.lists.pending` | 正在提交的双名单事务所保留的旧完整快照目录；原子移出是提交点，中断后用于读取旧策略和回滚 | [Root 生命周期脚本与 WebUI 桥接](modules/module-lifecycle-and-webui.md) |
+| `apply-lists` | WebUI 在本地暂存全部名单更改后调用的一次批量命令；比较原名单及已应用的模式/系统应用权限再保存明确目标 | [Root 生命周期脚本与 WebUI 桥接](modules/module-lifecycle-and-webui.md) |
+| `blacklist.txt` | 黑名单文件；黑名单模式的目标集合，也是白名单模式下允许强停非核心系统应用时使用的明确名单 | [Root 生命周期脚本与 WebUI 桥接](modules/module-lifecycle-and-webui.md) |
+| `SIGHUP` | 控制脚本请求守护重新读取配置的信号；发送成功不代表守护已经确认加载完成 | [Root 生命周期脚本与 WebUI 桥接](modules/module-lifecycle-and-webui.md) |
 
 证据状态：除特别标注外，本页基于当前源码已确认。

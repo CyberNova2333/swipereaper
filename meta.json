@@ -34,19 +34,19 @@
     "force-stop"
   ],
   "summary": {
-    "zh": "适配 Magisk / KernelSU / APatch 的轻量级原生划卡即停 Root 模块：静态链接 arm64-v8a Rust 守护进程通过 UID 鉴权的 logcat events 零轮询识别有明确原因的最近任务卡片移除，经防抖、多用户前台确认、音频播放豁免与核心保护后执行指定用户的包级 am force-stop；Home 与应用切换不触发。内置支持策略暂存、统一应用与 inotify 热重载的 MD3 Monet WebUI。",
-    "en": "Lightweight swipe-to-stop Android root module for Magisk, KernelSU, and APatch: a static arm64-v8a Rust daemon identifies explicit Recents-card removal paths from UID-authenticated logcat events with zero polling, applies debounce and foreground/audio/core protections, then runs package-level am force-stop for the target Android user. Home and app switching do not trigger stops. Includes a Material Design 3 Monet WebUI with staged policy edits, explicit apply, and inotify hot reload."
+    "zh": "适配 Magisk / KernelSU / APatch 的轻量级原生划卡即停 Root 模块：静态链接 arm64-v8a Rust 守护进程通过 UID 鉴权的 logcat events 零轮询识别有明确原因的最近任务卡片移除，经防抖、多用户前台确认、音频播放豁免与核心保护后执行指定用户的包级 am force-stop；Home 与应用切换不触发。内置名单与策略分别暂存、各页底部统一应用及 inotify 热重载的 MD3 Monet WebUI。",
+    "en": "Lightweight swipe-to-stop Android root module for Magisk, KernelSU, and APatch: a static arm64-v8a Rust daemon identifies explicit Recents-card removal paths from UID-authenticated logcat events with zero polling, applies debounce and foreground/audio/core protections, then runs package-level am force-stop for the target Android user. Home and app switching do not trigger stops. Includes a Material Design 3 Monet WebUI with independent list and policy drafts, bottom-of-page apply controls, and inotify hot reload."
   },
   "highlights": {
     "zh": [
       "零外部依赖纯 Rust 原生守护进程（arm64-v8a 静态剥离 ELF），通过 logcat -v threadtime,uid 源头过滤与 inotify/Condvar 阻塞等待实现零轮询极低开销",
       "严格多维防护：系统 UID 1000 事件鉴权、硬编码核心/Root 管理器/默认桌面/输入法保护、Android 10–16 音频会话豁免及多用户 (user_id, package) 隔离调度",
-      "全框架兼容脚本与 MD3 Monet WebUI：支持策略暂存与统一应用、白名单/黑名单热重载、512KB 日志自动截断及一键打包 SwipeReaper-v1.2.0.zip"
+      "全框架兼容脚本与 MD3 Monet WebUI：支持名单与策略分别暂存、页面底部统一应用、白名单/黑名单热重载、512KB 日志自动截断及一键打包 SwipeReaper-v1.2.0.zip"
     ],
     "en": [
       "Zero-dependency static arm64-v8a Rust daemon blocking on UID-filtered logcat events, inotify, and Condvar timers with zero polling overhead",
       "Defense-in-depth guards: system UID 1000 event validation, hardcoded core/root-manager/launcher/IME exemptions, Android 10–16 audio playback checks, and per-user (user_id, package) scheduling",
-      "Cross-framework Magisk / KernelSU / APatch module lifecycle scripts and a Material Design 3 Monet WebUI with staged policy edits, explicit apply, live hot reload, and 512KB log rotation"
+      "Cross-framework Magisk / KernelSU / APatch module lifecycle scripts and a Material Design 3 Monet WebUI with independent list and policy drafts, explicit apply, live hot reload, and 512KB log rotation"
     ]
   },
   "quickStart": [

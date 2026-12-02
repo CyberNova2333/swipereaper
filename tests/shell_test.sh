@@ -408,7 +408,7 @@ async function race(valuesA, valuesB, extraEnv) {
   const expected = config(winner === 0 ? valuesA : valuesB);
   assert.deepEqual(getStatus().config, expected);
   assert.deepEqual(loser.data.config, expected);
-  assert.equal(count('locks'), 2);
+  assert.equal(count('locks'), 3); // Two writers plus the coherent status snapshot.
   assert.equal(count('writes'), 1);
   assert.equal(count('notifications'), 1);
 }
@@ -637,6 +637,234 @@ async function main() {
 main().catch(err => { console.error(err); process.exitCode = 1; });
 JS
 sr_test_shell "$MOD_DIR/control.sh" reset-config >/dev/null
+
+
+echo "==> 6c. Test staged list transactions, recovery, protection, and concurrent CAS"
+node - "$SR_TEST_SHELL" "$SR_TEST_SHELL_KIND" "$MOD_DIR" "$STATE_DIR" <<'JS'
+const fs = require('fs');
+const path = require('path');
+const assert = require('assert/strict');
+const { spawn, spawnSync } = require('child_process');
+const [shell, kind, mod, state] = process.argv.slice(2);
+const prefix = kind === 'busybox' ? ['sh'] : kind === 'posix' ? ['--posix'] : [];
+const control = path.join(mod, 'control.sh');
+const common = path.join(mod, 'lib/common.sh');
+const originalCommon = fs.readFileSync(common, 'utf8');
+const white = path.join(state, 'whitelist.txt');
+const black = path.join(state, 'blacklist.txt');
+const pending = path.join(state, '.lists.pending');
+const traces = ['list-locks', 'list-writes', 'list-notifications'];
+function raw(args, env = {}) {
+  return spawnSync(shell, [...prefix, control, ...args], {
+    env: { ...process.env, ...env }, encoding: 'utf8', timeout: 20000,
+  });
+}
+function decode(r) {
+  assert.equal(r.error, undefined);
+  assert.equal(r.signal, null);
+  return { status: r.status, data: JSON.parse(r.stdout) };
+}
+function call(args, env) { return decode(raw(args, env)); }
+function asyncCall(args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(shell, [...prefix, control, ...args], {
+      env: process.env, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', b => { stdout += b; });
+    child.stderr.on('data', b => { stderr += b; });
+    child.on('error', reject);
+    child.on('close', (status, signal) => resolve(decode({ status, signal, stdout, stderr })));
+  });
+}
+function args(w, b, nw, nb, mode = 'whitelist', sys = 'false') {
+  return ['apply-lists', mode, sys, w, b, nw, nb];
+}
+function reset() {
+  fs.writeFileSync(path.join(state, 'config.conf'), 'MODE=whitelist\nALLOW_SYSTEM_APPS=false\n');
+  fs.writeFileSync(white, '# preserve white comment\ncom.example.oldwhite\n');
+  fs.writeFileSync(black, '# preserve black comment\ncom.example.oldblack\n');
+  fs.rmSync(pending, { recursive: true, force: true });
+  fs.rmSync(path.join(state, 'list-failed-once'), { force: true });
+  for (const name of traces) fs.writeFileSync(path.join(state, name), '');
+}
+function count(name) {
+  return fs.readFileSync(path.join(state, name), 'utf8').trim().split('\n').filter(Boolean).length;
+}
+function snapshot() { return [fs.readFileSync(white, 'utf8'), fs.readFileSync(black, 'utf8')]; }
+const beforeW = 'com.example.oldwhite';
+const beforeB = 'com.example.oldblack';
+const desiredW = 'com.example.newwhite';
+const desiredB = 'com.example.newblack';
+const batch = () => args(beforeW, beforeB, desiredW, desiredB);
+async function main() {
+  fs.writeFileSync(common, originalCommon.replace('sr_lock_acquire() {', '_original_list_test_lock() {') + [
+    '',
+    'sr_lock_acquire() {',
+    '    printf "lock\\n" >> "$STATE/list-locks"',
+    '    _original_list_test_lock',
+    '}',
+    'sr_signal_daemon() { printf "HUP\\n" >> "$STATE/list-notifications"; }',
+    'mv() {',
+    '    _list_test_src=""',
+    '    for _list_test_arg do',
+    '        if [ -z "$_list_test_src" ] && [ "$_list_test_arg" != -f ]; then _list_test_src=$_list_test_arg; fi',
+    '        _list_test_dest=$_list_test_arg',
+    '    done',
+    '    _list_test_kind=""',
+    '    [ "$_list_test_dest" != "$STATE/whitelist.txt" ] || _list_test_kind=white',
+    '    [ "$_list_test_dest" != "$STATE/blacklist.txt" ] || _list_test_kind=black',
+    '    [ "$_list_test_src" != "$STATE/.lists.pending" ] || _list_test_kind=commit',
+    '    if [ -n "$_list_test_kind" ]; then',
+    '        printf "%s\\n" "$_list_test_kind" >> "$STATE/list-writes"',
+    '        if [ "${LIST_TEST_FAIL:-}" = "$_list_test_kind" ] && [ ! -e "$STATE/list-failed-once" ]; then',
+    '            : > "$STATE/list-failed-once"; return 1',
+    '        fi',
+    '        [ "${LIST_TEST_FAIL_ALWAYS:-}" != "$_list_test_kind" ] || return 1',
+    '    fi',
+    '    command mv "$@" || return 1',
+    '    if [ -n "$_list_test_kind" ] && [ "${LIST_TEST_KILL:-}" = "$_list_test_kind" ]; then kill -KILL "$$"; fi',
+    '}',
+    '',
+  ].join('\n'));
+  try {
+    reset();
+    const applied = call(batch());
+    assert.equal(applied.status, 0);
+    assert.deepEqual(applied.data, { ok: true, changed: true, mode: 'whitelist',
+      allowSystemApps: false, whitelist: [desiredW], blacklist: [desiredB] });
+    assert.equal(count('list-locks'), 1);
+    assert.equal(count('list-writes'), 3); // two replacements and one commit point
+    assert.equal(count('list-notifications'), 1);
+    assert.ok(!fs.existsSync(pending));
+    const saved = snapshot();
+    const stats = [fs.statSync(white, { bigint: true }), fs.statSync(black, { bigint: true })];
+    assert.equal(call(batch()).data.changed, false);
+    const retryDuringQueryFailure = call(batch(), { MOCK_MAGISK_FAIL: '1' });
+    assert.equal(retryDuringQueryFailure.status, 0);
+    assert.equal(retryDuringQueryFailure.data.changed, false,
+      'already-committed desired lists need no fresh protection query');
+    assert.deepEqual(snapshot(), saved);
+    assert.equal(fs.statSync(white, { bigint: true }).ino, stats[0].ino);
+    assert.equal(fs.statSync(black, { bigint: true }).mtimeNs, stats[1].mtimeNs);
+    assert.equal(count('list-notifications'), 1);
+    assert.equal(call(args(beforeW, beforeB, 'com.example.other', desiredB)).data.code, 'LISTS_CONFLICT');
+    assert.deepEqual(snapshot(), saved);
+    assert.equal(call(args(desiredW, desiredB, desiredW, desiredB, 'blacklist')).data.code, 'LISTS_CONFLICT');
+
+    reset();
+    assert.equal(call(['set-config', 'DELAY_MS', '1200']).status, 0);
+    assert.equal(call(batch()).status, 0, 'unrelated policy change must not conflict');
+    for (const pkg of ['com.android.systemui', 'com.hidden.magisk',
+      'com.android.launcher3', 'com.google.android.inputmethod.latin']) {
+      reset();
+      const old = snapshot();
+      assert.equal(call(args(beforeW, beforeB, beforeW, pkg)).data.code, 'PROTECTED_PACKAGE');
+      assert.deepEqual(snapshot(), old);
+      assert.equal(count('list-notifications'), 0);
+    }
+    reset();
+    fs.writeFileSync(white, 'com.android.systemui\n');
+    assert.equal(call(args('com.android.systemui', beforeB, 'com.android.systemui', ''),
+      { MOCK_MAGISK_FAIL: '1' }).status, 0, 'retaining protected old entries is allowed');
+    assert.equal(call(args('com.android.systemui', '', '', ''),
+      { MOCK_MAGISK_FAIL: '1' }).status, 0, 'removing old protected entries needs no query');
+    reset();
+    const oversized = Array.from({ length: 1025 }, (_, i) => 'a.a' + String(i).padStart(4, '0')).join(',');
+    for (const invalid of [
+      batch().slice(0, -1), [...batch(), 'extra'],
+      args(beforeW, beforeB, 'bad;id', ''), args(beforeW, beforeB, 'com.z,com.a', ''),
+      args(beforeW, beforeB, 'com.a,com.a', ''), args(beforeW, beforeB, ',com.a', ''),
+      args(beforeW, beforeB, 'com.a,', ''), args(beforeW, beforeB, 'android', ''),
+      args(beforeW, beforeB, 'a.' + 'a'.repeat(254), ''), args(beforeW, beforeB, oversized, ''),
+      args(beforeW, beforeB, 'a'.repeat(16385), ''), args(beforeW, beforeB, '', '', 'other'),
+    ]) {
+      const absent = path.join(state, 'must-not-initialize');
+      const r = call(invalid, { SWIPEREAPER_STATE: absent });
+      assert.equal(r.data.code, 'INVALID_ARGUMENT');
+      assert.ok(!fs.existsSync(absent), 'invalid input must precede initialization');
+    }
+    assert.equal(call(batch(), { SWIPEREAPER_DISABLE_FLOCK: '1' }).data.code, 'FLOCK_UNAVAILABLE');
+    assert.equal(count('list-notifications'), 0);
+
+    for (const point of ['white', 'black', 'commit']) {
+      reset();
+      const old = snapshot();
+      assert.equal(call(batch(), { LIST_TEST_FAIL: point }).data.code, 'LISTS_WRITE_FAILED', point);
+      assert.deepEqual(snapshot(), old, point + ' rollback preserves raw comments');
+      assert.ok(!fs.existsSync(pending), point);
+      assert.equal(count('list-notifications'), 0);
+    }
+    for (const point of ['white', 'black']) {
+      reset();
+      const old = snapshot();
+      const killed = raw(batch(), { LIST_TEST_KILL: point });
+      assert.equal(killed.signal, 'SIGKILL');
+      assert.ok(fs.existsSync(pending));
+      assert.equal(fs.readFileSync(path.join(pending, 'whitelist.txt'), 'utf8'), old[0]);
+      assert.equal(fs.readFileSync(path.join(pending, 'blacklist.txt'), 'utf8'), old[1]);
+      const status = call(['status']);
+      assert.equal(status.status, 0);
+      assert.deepEqual(status.data.whitelist, [beforeW]);
+      assert.deepEqual(status.data.blacklist, [beforeB]);
+      assert.deepEqual(snapshot(), old);
+      assert.ok(!fs.existsSync(pending));
+    }
+    reset();
+    assert.equal(call(batch(), { LIST_TEST_FAIL_ALWAYS: 'black' }).data.code, 'LISTS_RECOVERY_FAILED');
+    assert.ok(fs.existsSync(pending));
+    assert.equal(call(['status'], { LIST_TEST_FAIL_ALWAYS: 'black' }).data.code, 'LISTS_RECOVERY_FAILED');
+    assert.ok(fs.existsSync(pending));
+    assert.equal(call(['status']).status, 0);
+    assert.ok(!fs.existsSync(pending));
+
+    reset();
+    const results = await Promise.all([asyncCall(batch()),
+      asyncCall(args(beforeW, beforeB, 'com.example.otherwhite', 'com.example.otherblack'))]);
+    const winner = results.find(r => r.status === 0);
+    const loser = results.find(r => r.status !== 0);
+    assert.ok(winner && loser);
+    assert.equal(loser.data.code, 'LISTS_CONFLICT');
+    const observed = call(['status']).data;
+    assert.deepEqual(observed.whitelist, winner.data.whitelist);
+    assert.deepEqual(observed.blacklist, winner.data.blacklist);
+    assert.deepEqual(loser.data.whitelist, winner.data.whitelist);
+    assert.deepEqual(loser.data.blacklist, winner.data.blacklist);
+    assert.equal(count('list-notifications'), 1);
+
+    reset();
+    fs.writeFileSync(white, '\u00a0com.example.oldwhite\u3000 # unicode trim\ncom.example.oldwhite\n');
+    assert.deepEqual(call(['status']).data.whitelist, [beforeW]);
+    assert.equal(call(batch()).status, 0);
+    for (const damaged of [Buffer.from('com.example.bad\0\n'),
+      Buffer.concat([Buffer.from('# bad utf8 '), Buffer.from([0xff])])]) {
+      reset();
+      fs.writeFileSync(white, damaged);
+      assert.equal(call(['status']).data.code, 'LISTS_READ_FAILED');
+      assert.equal(call(batch()).data.code, 'LISTS_READ_FAILED');
+      assert.deepEqual(fs.readFileSync(white), damaged);
+      assert.equal(count('list-notifications'), 0);
+    }
+    reset();
+    fs.mkdirSync(pending);
+    fs.writeFileSync(path.join(pending, 'whitelist.txt'), 'com.example.oldwhite\n');
+    assert.equal(call(['status']).data.code, 'LISTS_RECOVERY_FAILED');
+    assert.ok(fs.existsSync(pending), 'damaged journal must remain for safe diagnosis');
+    reset();
+    const target = path.join(state, 'lock-target');
+    fs.writeFileSync(target, 'leave-me');
+    fs.rmSync(path.join(state, '.lists.lock'), { force: true });
+    fs.symlinkSync(target, path.join(state, '.lists.lock'));
+    assert.equal(call(batch()).data.code, 'LISTS_WRITE_FAILED');
+    assert.equal(fs.readFileSync(target, 'utf8'), 'leave-me');
+    fs.unlinkSync(path.join(state, '.lists.lock'));
+  } finally {
+    fs.writeFileSync(common, originalCommon);
+    reset();
+  }
+}
+main().catch(err => { console.error(err); process.exitCode = 1; });
+JS
 
 echo "==> 7. Test list-toggle/add/remove and core/dynamic protection guards"
 printf 'com.keep.first' > "$STATE_DIR/whitelist.txt"

@@ -26,7 +26,7 @@
 | `daemon/src/task_map.rs` | 有界（512）`TaskID -> Package` LRU 映射及任务生命周期移除去重 | `TaskMap`, `begin_task`, `bind_activity`, `seed_from_entries`, `remove` | 原任务包归属不被跨应用活动覆盖；消费记录阻止后续活动退出/任务删除重新排队，映射数量汇报至 `state.json` |
 | `daemon/src/guard.rs` | 核心保护名单、隐藏 Magisk 与多用户桌面/IME 分类 | `evaluate_stop_decision`, `GuardState`, `is_hardcoded_core_protected` | 被 `scheduler.rs` 在放行判定前调用 |
 | `daemon/src/scheduler.rs` | 基于 `Condvar` 的防抖延迟调度、批缓存与强停执行 | `Scheduler`, `AndroidExecutor`, `StopCounters` | 独立工作线程执行，`logcat.rs` 投递或取消任务 |
-| `daemon/src/config.rs` | `config.conf`、名单文件解析与指纹热重载 | `ConfigStore`, `parse_config_str`, `parse_package_list_str` | `main.rs` 控制线程与 `scheduler.rs` 共用 |
+| `daemon/src/config.rs` | 配置/名单解析、名单事务读锁与中断快照保护、指纹热重载 | `ConfigStore`, `parse_config_str`, `parse_package_list_str` | `main.rs` 控制线程与 `scheduler.rs` 共用 |
 | `daemon/src/logger.rs` | 共享 `io.lock` 日志轮转、`history.tsv` 追加及 `state.json` 写出 | `Logger`, `append_history`, `write_state_json` | 被全部守护线程调用并与 `control.sh` 共享锁 |
 
 最近测试入口：`RUSTFLAGS="-D warnings" cargo test --manifest-path daemon/Cargo.toml`。
@@ -40,7 +40,7 @@
 | 重要代码 | 功能 | 关键符号 | 调用方 / 使用方 |
 | --- | --- | --- | --- |
 | `module/lib/common.sh` | BusyBox 探测、`flock`/`.ctl.lock`、JSON 转义与原子配置读写 | `sr_lock_acquire`, `sr_io_lock_acquire`, `sr_json_quote`, `sr_read_config_snapshot`, `sr_write_config_snapshot`, `sr_write_config_val` | 被 `control.sh`、`service.sh`、`action.sh`、`uninstall.sh` 引入 |
-| `module/control.sh` | WebUI 后端允许列表 CLI 桥接、配置版本比较与批量保存 | `emit_status`, `emit_config_snapshot`, `apply-config`, `emit_apps`, `emit_history_json` | 由 WebUI `api.mjs` 通过 `ksu.exec` 调用 |
+| `module/control.sh` | WebUI 后端允许列表 CLI 桥接、策略/名单基线比较与批量保存 | `emit_status`, `emit_config_snapshot`, `apply-config`, `apply-lists`, `emit_apps`, `emit_history_json` | 由 WebUI `api.mjs` 通过 `ksu.exec` 调用 |
 | `module/customize.sh` | 校验 `arm64-v8a` ABI、初始化 `/data/adb/swipereaper/` 与保留旧配置 | `ABI_ARCH`, `STATE` | 管理器刷入压缩包时由安装框架加载 |
 | `module/service.sh` | 检查启用状态后异步等待开机完成并延迟 10 秒拉起守护 | `SWIPEREAPER_BOOT_DELAY`, `SWIPEREAPER_BOOT_WAIT_MAX` | Root 框架在 `late_start service` 阶段执行 |
 | `module/action.sh` | 管理器 Action 一键启动/暂停守护并输出计数摘要 | `sr_daemon_alive`, `sr_split_history_row` | 用户点击管理器模块 Action 按钮时执行 |
@@ -57,9 +57,9 @@
 
 | 重要代码 | 功能 | 关键符号 | 调用方 / 使用方 |
 | --- | --- | --- | --- |
-| `module/webroot/api.mjs` | FIFO 串行命令桥、输入白名单校验、响应校验与元信息/图标解析 | `buildCommand`, `createApiClient`, `validateStatus`, `enrichAppMeta`, `getAppIconUrl` | 被 `app.mjs` 导入并被 `tests/webui.test.mjs` 测试 |
-| `module/webroot/app.mjs` | 三页签与共享策略草稿、统一应用/刷新、Monet 极性探测、APP 卡片分页与系统显隐过滤 | `mountApp`, `applyConfigDraft`, `acceptStatus`, `reconcileAppsWithStatus`, `resolveAppRowState`, `filterApps` | 由 `index.html` 加载运行 |
-| `module/webroot/index.html` | 三页签控制台页面结构、快捷配置卡与严格 CSP 声明（含 `ksu:` 图标） | `panel-apps`, `quick-config-card`, `apps-options-menu`, `panel-policy` | 宿主 WebUI 容器入口 |
+| `module/webroot/api.mjs` | FIFO 串行命令桥、策略/名单输入与快照校验、元信息/图标解析 | `buildCommand`, `createApiClient`, `validateStatus`, `validateLists`, `validateListsSnapshot`, `enrichAppMeta` | 被 `app.mjs` 导入并被 `tests/webui.test.mjs` 测试 |
+| `module/webroot/app.mjs` | 三页签与独立名单/策略草稿、分别应用/刷新、Monet 极性探测、APP 卡片分页与系统显隐过滤 | `mountApp`, `applyConfigDraft`, `applyListsDraft`, `acceptStatus`, `reconcileAppsWithStatus`, `resolveAppRowState` | 由 `index.html` 加载运行 |
+| `module/webroot/index.html` | 应用名单、记录和策略三页结构、各配置页底部操作条与严格 CSP（含 `ksu:` 图标） | `panel-apps`, `lists-actions`, `apps-options-menu`, `panel-policy`, `config-actions` | 宿主 WebUI 容器入口 |
 | `module/webroot/style.css` | MD3 色彩变量、Monet 兼容与 pre-`color-mix()` 回退样式 | `data-theme`, `data-monet` | 由 `index.html` 引入 |
 
 最近测试入口：`node --test tests/webui.test.mjs`。

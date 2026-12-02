@@ -23,4 +23,6 @@
 | 隐藏源码链接后主流程是否仍能读懂？ | 通过 | 每个 `## Step N` 均先交代触发输入、状态流转与下游依赖，再用源码路径作证据 | 无需调整 |
 | `code-map.md` 是否覆盖全部自研目录并标明排除项？ | 通过 | [第一方代码责任地图](../code-map.md) 列出 `daemon/`、`module/`、`module/webroot/`、`tests/` 及排除项 `vendor/`/`dist/`/`target/` | 无需调整 |
 | 关键边界、拒绝路径与回退逻辑是否均有实据？ | 通过 | [事件流鉴权、防抖与保护机制](../modules/event-stream-and-guard.md) 与 [Root 生命周期脚本与 WebUI 桥接](../modules/module-lifecycle-and-webui.md) 均给出多例正反对照表 | 保持同步 |
-| 证据台账是否覆盖多轮审查并说明未实机验证边界？ | 通过 | [源码证据台账](source-evidence.md) 记录 Pass 1 / Pass 2 遍历与真实 Android 设备的差距说明 | 真机测试后补充实测备注 |
+| 证据台账是否覆盖多轮审查并说明未实机验证边界？ | 通过 | [源码证据台账](source-evidence.md) 记录 Pass 1–5 源码遍历、独立复查及与真实 Android 设备的差距 | 真机测试后补充实测备注 |
+| 两页草稿的保存与刷新范围能否分清？ | 通过 | [Root 生命周期脚本与 WebUI 桥接](../modules/module-lifecycle-and-webui.md) 明确底部操作只处理本页，顶栏刷新保留两份草稿；名单已应用路由变化、手动项摘要和撤销均有交互证据 | 28 项 WebUI 回归与独立复查、三视口真实浏览器通过 |
+| 双名单保存是否交代一致性与失败边界？ | 通过 | [生命周期与 WebUI 指南](../modules/module-lifecycle-and-webui.md) 说明专用名单锁、旧完整快照、提交点事件、中断恢复、无 flock 拒绝、成功保存规范化及断电持久性未验证 | Rust / Shell 故障注入和真实 API→Shell 合同验证；不声称真机重载已确认 |

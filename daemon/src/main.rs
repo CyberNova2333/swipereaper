@@ -30,7 +30,7 @@ const VERSION: &str = match option_env!("SWIPEREAPER_BUILD_VERSION") {
     None => concat!("v", env!("CARGO_PKG_VERSION")),
 };
 const DEFAULT_CONFIG_DIR: &str = "/data/adb/swipereaper";
-const WATCHED_CONFIG_FILES: &[&str] = &["config.conf", "whitelist.txt", "blacklist.txt", "paused"];
+const WATCHED_CONFIG_FILES: &[&str] = &["config.conf", "whitelist.txt", "blacklist.txt", "paused", ".lists.pending"];
 
 fn print_usage() {
     println!(

@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   buildCommand,
   getConfigRevision,
   validateConfigSnapshot,
+  validateListsSnapshot,
   createApiClient,
   enrichAppLabels,
   enrichAppMeta,
@@ -88,6 +90,24 @@ function saveMockConfig(status, config) {
   status.config = structuredClone(config);
   status.configRevision = configRevision;
   return { ok: true, changed, configRevision, config: structuredClone(config) };
+}
+
+function saveMockLists(status, lists) {
+  const snapshot = validateListsSnapshot({
+    mode: status.config.mode, allowSystemApps: status.config.allowSystemApps, ...lists,
+  });
+  const changed = JSON.stringify([status.whitelist.slice().sort(), status.blacklist.slice().sort()])
+    !== JSON.stringify([snapshot.whitelist, snapshot.blacklist]);
+  status.whitelist = snapshot.whitelist.slice();
+  status.blacklist = snapshot.blacklist.slice();
+  return { ok: true, changed, ...snapshot };
+}
+
+function statusLists(status) {
+  return validateListsSnapshot({
+    mode: status.config.mode, allowSystemApps: status.config.allowSystemApps,
+    whitelist: status.whitelist, blacklist: status.blacklist,
+  });
 }
 
 function makeValidApps() {
@@ -584,19 +604,14 @@ function createFakeDoc() {
   reg('strong', 'list-count');
   reg('span', 'active-mode-foot');
   reg('span', 'updated-at');
-  reg('span', 'quick-config-summary');
-  reg('button', 'toggle-quick-config');
-  reg('div', 'quick-config-body');
-  const qModeW = reg('button', '', 'mode-seg-btn');
-  qModeW.dataset.modeOption = 'whitelist';
-  const qModeB = reg('button', '', 'mode-seg-btn');
-  qModeB.dataset.modeOption = 'blacklist';
-  reg('form', 'quick-delay-form');
-  reg('input', 'quick-delay-input');
-  const qAudio = reg('button', 'quick-switch-skip-audio', 'switch config-switch');
-  qAudio.dataset.configKey = 'SKIP_ACTIVE_AUDIO';
-  const qSys = reg('button', 'quick-switch-allow-system', 'switch config-switch');
-  qSys.dataset.configKey = 'ALLOW_SYSTEM_APPS';
+  reg('button', 'apply-lists');
+  reg('button', 'refresh-lists');
+  reg('button', 'cancel-lists-refresh');
+  reg('strong', 'lists-draft-state');
+  reg('p', 'lists-draft-hint');
+  reg('p', 'lists-action-message');
+  reg('p', 'lists-refresh-hint');
+  reg('div', 'lists-pending');
 
   reg('h2', 'apps-list-title');
   reg('p', 'apps-mode-hint');
@@ -730,7 +745,7 @@ function createFakeDoc() {
   };
 }
 
-test('mountApp end-to-end renders status/apps and handles pause, list toggle, and default staging', async () => {
+test('mountApp end-to-end renders status/apps and handles pause, list staging, and default staging', async () => {
   const doc = createFakeDoc();
   const calls = [];
   const statusData = makeValidStatus();
@@ -744,22 +759,8 @@ test('mountApp end-to-end renders status/apps and handles pause, list toggle, an
       statusData.daemon.paused = args[0] === 'true';
       return { ok: true, message: statusData.daemon.paused ? '已暂停划卡自动强停' : '已恢复划卡自动强停' };
     }
-    if (cmd === 'list-add' || cmd === 'list-remove') {
-      const target = appsData.apps.find(a => a.pkg === args[1]);
-      if (target) {
-        if (args[0] === 'whitelist') {
-          target.whitelisted = cmd === 'list-add';
-          if (target.whitelisted && !statusData.whitelist.includes(args[1])) statusData.whitelist.push(args[1]);
-          if (!target.whitelisted) statusData.whitelist = statusData.whitelist.filter(p => p !== args[1]);
-        } else {
-          target.blacklisted = cmd === 'list-add';
-          if (target.blacklisted && !statusData.blacklist.includes(args[1])) statusData.blacklist.push(args[1]);
-          if (!target.blacklisted) statusData.blacklist = statusData.blacklist.filter(p => p !== args[1]);
-        }
-      }
-      return { ok: true, message: 'updated' };
-    }
     if (cmd === 'apply-config') return saveMockConfig(statusData, args[1]);
+    if (cmd === 'apply-lists') return saveMockLists(statusData, args[1]);
     if (cmd === 'clear-logs') {
       statusData.logs = [];
       statusData.history = [];
@@ -773,7 +774,7 @@ test('mountApp end-to-end renders status/apps and handles pause, list toggle, an
 
   assert.equal(doc.getElementById('daemon-status').textContent, '监听运行中');
   assert.equal(doc.getElementById('stop-count').textContent, '5');
-  assert.match(doc.getElementById('quick-config-summary').textContent, /白名单 · 800ms · 音频豁免/);
+  assert.equal(doc.getElementById('quick-config-summary'), null);
 
   // Default showSystemApps = false hides system apps and reveals scope hint bar
   assert.equal(doc.getElementById('apps-list').querySelectorAll('.switch').length, 2);
@@ -785,6 +786,10 @@ test('mountApp end-to-end renders status/apps and handles pause, list toggle, an
   assert.ok(gameCard);
   assert.ok(gameCard.querySelectorAll('.app-icon-fallback').length === 1);
   gameCard.click();
+  assert.ok(!statusData.whitelist.includes('com.example.game'));
+  assert.ok(!calls.some(([command]) => command.startsWith('list-')));
+  assert.match(doc.getElementById('lists-draft-state').textContent, /1 项未应用/);
+  doc.getElementById('apply-lists').click();
   await new Promise(r => setTimeout(r, 20));
   assert.ok(statusData.whitelist.includes('com.example.game'));
 
@@ -799,21 +804,15 @@ test('mountApp end-to-end renders status/apps and handles pause, list toggle, an
   sysCard.click();
   assert.match(doc.getElementById('toast').textContent, /核心\/桌面\/输入法保护/);
 
-  // Quick-config edits a shared draft; only the common apply button writes.
-  doc.getElementById('quick-delay-input').value = '1200';
-  doc.getElementById('quick-delay-form').dispatchEvent({ type: 'submit' });
+  // Policy edits a local draft; only its page apply button writes.
+  doc.getElementById('delay-input').value = '1200';
+  doc.getElementById('delay-form').dispatchEvent({ type: 'submit' });
   assert.equal(statusData.config.delayMs, 800);
   doc.getElementById('apply-config').click();
   await new Promise(r => setTimeout(r, 20));
   assert.equal(statusData.config.delayMs, 1200);
   assert.equal(doc.getElementById('delay-input').value, '1200');
-  assert.match(doc.getElementById('quick-config-summary').textContent, /1200ms/);
 
-  // Collapsing & expanding quick-config card works cleanly
-  doc.getElementById('toggle-quick-config').click();
-  assert.equal(doc.getElementById('quick-config-body').hidden, true);
-  doc.getElementById('toggle-quick-config').click();
-  assert.equal(doc.getElementById('quick-config-body').hidden, false);
 
   // Upgraded querySelectorAll verifies delay preset buttons actually work
   const preset1500 = doc.querySelectorAll('.chip-btn[data-delay="1500"]')[0];
@@ -943,30 +942,7 @@ test('MODE=whitelist + ALLOW_SYSTEM_APPS=true auto-reveals system apps, routes b
         return structuredClone(appsData);
       }
       if (cmd === 'apply-config') return saveMockConfig(statusData, args[1]);
-      if (cmd === 'list-toggle' || cmd === 'list-add') {
-        const [listName, pkg] = args;
-        const listArr = listName === 'whitelist' ? statusData.whitelist : statusData.blacklist;
-        const appObj = appsData.apps.find(a => a.pkg === pkg);
-        if (cmd === 'list-add' || !listArr.includes(pkg)) {
-          if (!listArr.includes(pkg)) listArr.push(pkg);
-          if (appObj) appObj[listName === 'whitelist' ? 'whitelisted' : 'blacklisted'] = true;
-        } else {
-          statusData[listName] = listArr.filter(p => p !== pkg);
-          if (appObj) appObj[listName === 'whitelist' ? 'whitelisted' : 'blacklisted'] = false;
-        }
-        return { ok: true, message: 'ok' };
-      }
-      if (cmd === 'list-remove') {
-        const [listName, pkg] = args;
-        statusData[listName] = statusData[listName].filter(p => p !== pkg);
-        const appObj = appsData.apps.find(a => a.pkg === pkg);
-        if (appObj) appObj[listName === 'whitelist' ? 'whitelisted' : 'blacklisted'] = false;
-        return { ok: true, message: 'removed' };
-      }
-      if (cmd === 'reset-config') {
-        statusData.config.allowSystemApps = false;
-        return { ok: true, message: 'reset' };
-      }
+      if (cmd === 'apply-lists') return saveMockLists(statusData, args[1]);
       return { ok: true, message: 'ok' };
     };
 
@@ -977,8 +953,8 @@ test('MODE=whitelist + ALLOW_SYSTEM_APPS=true auto-reveals system apps, routes b
     assert.equal(doc.getElementById('apps-list').querySelectorAll('.switch').length, 200);
     assert.equal(doc.getElementById('apps-scope-bar').hidden, false);
 
-    // Applying ALLOW_SYSTEM_APPS from its shared draft reveals system apps and syncs Tab 3
-    doc.getElementById('quick-switch-allow-system').click();
+    // Applying ALLOW_SYSTEM_APPS from the policy draft reveals system apps
+    doc.getElementById('switch-allow-system').click();
     assert.equal(statusData.config.allowSystemApps, false);
     doc.getElementById('apply-config').click();
     await new Promise(r => setTimeout(r, 25));
@@ -1006,17 +982,19 @@ test('MODE=whitelist + ALLOW_SYSTEM_APPS=true auto-reveals system apps, routes b
     assert.equal(sysSwitch.disabled, false);
     sysSwitch.click();
     await new Promise(r => setTimeout(r, 25));
-    assert.ok(calls.some(c => c[0] === 'list-add' && c[1] === 'blacklist' && c[2] === 'com.vendor.sysbloat'));
-    assert.ok(statusData.blacklist.includes('com.vendor.sysbloat'));
+    assert.ok(!calls.some(c => c[0] === 'list-add'));
+    assert.ok(!statusData.blacklist.includes('com.vendor.sysbloat'));
+    assert.equal(doc.querySelectorAll('.switch[data-pkg="com.vendor.sysbloat"]')[0].getAttribute('aria-checked'), 'true');
 
-    // Trapped core-protected item already in whitelist.txt remains removable via list-remove
+    // Trapped core-protected item already in whitelist.txt can be staged for removal
     const trappedSwitch = doc.querySelectorAll('.switch[data-pkg="com.android.systemui"]')[0];
     assert.ok(trappedSwitch);
     assert.equal(trappedSwitch.disabled, false);
     assert.equal(trappedSwitch.dataset.actionMode, 'remove');
     trappedSwitch.click();
     await new Promise(r => setTimeout(r, 25));
-    assert.ok(calls.some(c => c[0] === 'list-remove' && c[1] === 'whitelist' && c[2] === 'com.android.systemui'));
+    assert.ok(!calls.some(c => c[0] === 'list-remove'));
+    assert.ok(statusData.whitelist.includes('com.android.systemui'));
 
     // Overflow options menu: sort by package name reversed, expand manual pkg box, and dismiss on outside click
     doc.getElementById('btn-apps-menu').click();
@@ -1040,8 +1018,15 @@ test('MODE=whitelist + ALLOW_SYSTEM_APPS=true auto-reveals system apps, routes b
     doc.getElementById('manual-pkg-input').value = 'com.vendor.extra';
     doc.getElementById('manual-pkg-form').dispatchEvent({ type: 'submit' });
     await new Promise(r => setTimeout(r, 25));
-    assert.ok(calls.some(c => c[0] === 'list-add' && c[1] === 'blacklist' && c[2] === 'com.vendor.extra'));
+    assert.ok(!calls.some(c => c[0] === 'list-add'));
     assert.equal(doc.getElementById('manual-pkg-input').value, '');
+    assert.match(doc.getElementById('lists-draft-state').textContent, /3 项未应用/);
+    doc.getElementById('apply-lists').click();
+    await waitForUi(() => /名单已保存/.test(doc.getElementById('lists-action-message').textContent) && !doc.getElementById('refresh').disabled);
+    assert.ok(statusData.blacklist.includes('com.vendor.sysbloat'));
+    assert.ok(statusData.blacklist.includes('com.vendor.extra'));
+    assert.ok(!statusData.whitelist.includes('com.android.systemui'));
+    assert.equal(calls.filter(c => c[0] === 'apply-lists').length, 1);
 
     // Even if the apps read fails after applying defaults, cached rows use the saved status
     failApps = true;
@@ -1132,75 +1117,6 @@ async function waitForUi(predicate, message) {
   }
 }
 
-test('late successful writes remain idempotent when the user retries stale list and pause controls', async () => {
-  const doc = createFakeDoc();
-  const status = makeValidStatus({ whitelist: [] });
-  const apps = makeValidApps();
-  const mutations = [];
-  let nextDelay = null;
-  let releasePending = () => {};
-  const deferNext = command => {
-    let started;
-    const entered = new Promise(resolve => { started = resolve; });
-    const gate = new Promise(resolve => { releasePending = resolve; });
-    nextDelay = { command, gate, started };
-    return { entered, release: releasePending };
-  };
-  const api = createApiClient(async shell => {
-    const [command, ...args] = shell.split(' ').slice(2);
-    if (command === 'status') return { errno: 0, stdout: JSON.stringify(status) };
-    if (command === 'apps') return { errno: 0, stdout: JSON.stringify(apps) };
-    mutations.push([command, ...args]);
-    if (command === 'list-add' || command === 'list-remove') {
-      const [list, pkg] = args;
-      status[list] = status[list].filter(value => value !== pkg);
-      if (command === 'list-add') status[list].push(pkg);
-    } else if (command === 'set-paused') {
-      status.daemon.paused = args[0] === 'true';
-    } else {
-      throw new Error(`Unexpected mutation: ${command}`);
-    }
-    const delayed = nextDelay;
-    if (delayed?.command === command) {
-      nextDelay = null;
-      delayed.started();
-      await delayed.gate;
-    }
-    return { errno: 0, stdout: JSON.stringify({ ok: true }) };
-  }, () => true, { timeoutMs: 40 });
-  const ui = mountApp(doc, api, { autoPollMs: 0 });
-  const getSwitch = () => doc.querySelectorAll('.switch[data-pkg="com.example.game"]')[0];
-  try {
-    await waitForUi(() => getSwitch() && !getSwitch().disabled);
-    for (const command of ['list-add', 'list-remove', 'set-paused']) {
-      const pending = deferNext(command);
-      const button = command === 'set-paused' ? doc.getElementById('btn-pause') : getSwitch();
-      const before = mutations.length;
-      button.click();
-      await pending.entered;
-      await waitForUi(() => !button.disabled && /超时/.test(doc.getElementById('error-banner').textContent));
-      button.click();
-      // The timed-out executor is still serialized, even though the UI can retry.
-      assert.equal(mutations.length, before + 1);
-      pending.release();
-      await waitForUi(() => mutations.length === before + 2 && !doc.getElementById('refresh').disabled);
-      assert.equal(mutations[before][0], command);
-      assert.deepEqual(mutations[before + 1], mutations[before]);
-      if (command === 'set-paused') {
-        assert.equal(status.daemon.paused, true);
-        assert.equal(doc.getElementById('daemon-status').textContent, '监听已暂停');
-      } else {
-        const selected = command === 'list-add';
-        assert.equal(status.whitelist.includes('com.example.game'), selected);
-        assert.equal(getSwitch().getAttribute('aria-checked'), String(selected));
-      }
-    }
-  } finally {
-    releasePending();
-    ui.destroy();
-  }
-});
-
 test('explicit refresh updates package metadata while ordinary list edits reuse and prune the cache', async () => {
   const previousKsu = globalThis.ksu;
   const doc = createFakeDoc();
@@ -1220,7 +1136,7 @@ test('explicit refresh updates package metadata while ordinary list edits reuse 
   const api = async (command, ...args) => {
     if (command === 'status') return structuredClone(status);
     if (command === 'apps') return structuredClone(apps);
-    if (command === 'list-add') status[args[0]].push(args[1]);
+    assert.fail('Local list staging must not call the root bridge: ' + command);
     return { ok: true };
   };
   const ui = mountApp(doc, api, { autoPollMs: 0 });
@@ -1319,7 +1235,7 @@ function setDraftInput(doc, id, value) {
 async function mountDraftFixture(options = {}) {
   const fixture = {
     doc: createFakeDoc(), status: makeValidStatus(options.status || {}), apps: makeValidApps(), calls: [],
-    onStatus: null, onApply: null, onApps: null,
+    onStatus: null, onApply: null, onApplyLists: null, onApps: null,
   };
   const api = async (command, ...args) => {
     fixture.calls.push([command, ...args]);
@@ -1327,6 +1243,9 @@ async function mountDraftFixture(options = {}) {
     if (command === 'apps') return fixture.onApps ? fixture.onApps() : structuredClone(fixture.apps);
     if (command === 'apply-config') {
       return fixture.onApply ? fixture.onApply(...args) : saveMockConfig(fixture.status, args[1]);
+    }
+    if (command === 'apply-lists') {
+      return fixture.onApplyLists ? fixture.onApplyLists(...args) : saveMockLists(fixture.status, args[1]);
     }
     throw new Error(`Unexpected command ${command}`);
   };
@@ -1340,7 +1259,7 @@ function mutations(calls) {
   return calls.filter(([command]) => command !== 'status' && command !== 'apps');
 }
 
-test('six shared config drafts edit immediately with zero writes and apply once while saved list routing stays unchanged', async () => {
+test('six policy config drafts edit immediately with zero writes and apply once while saved list routing stays unchanged', async () => {
   const f = await mountDraftFixture();
   const { doc, ui, status, calls } = f;
   const gate = deferred();
@@ -1348,9 +1267,9 @@ test('six shared config drafts edit immediately with zero writes and apply once 
     const baseline = status.configRevision;
     const modeButtons = doc.querySelectorAll('.mode-seg-btn[data-mode-option="blacklist"]');
     modeButtons[0].click();
-    setDraftInput(doc, 'quick-delay-input', '1200');
-    doc.getElementById('quick-switch-skip-audio').click();
-    doc.getElementById('quick-switch-allow-system').click();
+    setDraftInput(doc, 'delay-input', '1200');
+    doc.getElementById('switch-skip-audio').click();
+    doc.getElementById('switch-allow-system').click();
     doc.getElementById('switch-purge-uninstall').click();
     doc.querySelectorAll('.log-level-chip[data-log-level="debug"]')[0].click();
     assert.equal(mutations(calls).length, 0);
@@ -1370,7 +1289,7 @@ test('six shared config drafts edit immediately with zero writes and apply once 
     doc.getElementById('apply-config').click();
     assert.equal(mutations(calls).length, 1);
     assert.equal(doc.getElementById('delay-input').disabled, true);
-    assert.equal(doc.getElementById('quick-switch-skip-audio').disabled, true);
+    assert.equal(doc.getElementById('switch-skip-audio').disabled, true);
     assert.equal(doc.getElementById('apply-config').disabled, true);
     gate.resolve();
     await waitForUi(() => /配置已保存/.test(doc.getElementById('config-action-message').textContent)
@@ -1389,19 +1308,18 @@ test('rapid draft toggles return to baseline without writes and invalid delay te
   const f = await mountDraftFixture();
   const { doc, ui, calls } = f;
   try {
-    for (let i = 0; i < 12; i += 1) doc.getElementById('quick-switch-skip-audio').click();
+    for (let i = 0; i < 12; i += 1) doc.getElementById('switch-skip-audio').click();
     doc.querySelectorAll('.mode-seg-btn[data-mode-option="blacklist"]')[0].click();
-    doc.querySelectorAll('.mode-seg-btn[data-mode-option="whitelist"]')[1].click();
+    doc.querySelectorAll('.mode-seg-btn[data-mode-option="whitelist"]')[0].click();
     setDraftInput(doc, 'delay-input', '1200');
-    setDraftInput(doc, 'quick-delay-input', '800');
+    setDraftInput(doc, 'delay-input', '800');
     assert.equal(mutations(calls).length, 0);
     assert.equal(doc.getElementById('apply-config').disabled, true);
     assert.match(doc.getElementById('config-draft-state').textContent, /与设备一致/);
-    setDraftInput(doc, 'quick-delay-input', '');
+    setDraftInput(doc, 'delay-input', '');
     await ui.syncStatus({ silent: true });
     doc.getElementById('tab-policy').click();
     doc.getElementById('btn-theme').click();
-    assert.equal(doc.getElementById('quick-delay-input').value, '');
     assert.equal(doc.getElementById('delay-input').value, '');
     assert.equal(doc.getElementById('apply-config').disabled, true);
     assert.match(doc.getElementById('config-draft-hint').textContent, /100–30000/);
@@ -1423,7 +1341,6 @@ test('background polling and visibility reads preserve dirty values and their or
     doc.visibilityState = 'visible'; doc.dispatchDocEvent('visibilitychange');
     await waitForUi(() => !doc.getElementById('refresh').disabled);
     assert.equal(doc.getElementById('delay-input').value, '1400');
-    assert.equal(doc.getElementById('quick-delay-input').value, '1400');
     assert.equal(doc.getElementById('delay-input').disabled, false);
     f.onApply = async revision => {
       assert.equal(revision, baseline);
@@ -1454,7 +1371,7 @@ test('explicit refresh requires cancellable confirmation and only successful rea
     doc.getElementById('cancel-config-refresh').click();
     assert.equal(doc.getElementById('config-refresh-hint').hidden, true);
     assert.equal(doc.getElementById('delay-input').value, '1200');
-    doc.getElementById('refresh').click();
+    doc.getElementById('refresh-config').click();
     await waitForUi(() => doc.getElementById('config-refresh-hint').hidden);
     assert.equal(calls.length, initialReads);
     f.onStatus = async () => { throw new Error('读取设备失败'); };
@@ -1484,7 +1401,7 @@ test('new edits during a confirmed refresh survive its read while ordinary read 
     doc.getElementById('refresh-config').click();
     doc.getElementById('refresh-config').click();
     assert.equal(doc.getElementById('delay-input').disabled, false);
-    setDraftInput(doc, 'quick-delay-input', '1500');
+    setDraftInput(doc, 'delay-input', '1500');
     gate.resolve(structuredClone(status));
     await waitForUi(() => /新编辑已保留/.test(doc.getElementById('config-action-message').textContent));
     assert.equal(doc.getElementById('delay-input').value, '1500');
@@ -1541,7 +1458,7 @@ test('a confirmed save unlocks editing before optional slow apps reads and survi
     await waitForUi(() => /后续状态读取失败/.test(doc.getElementById('error-banner').textContent));
     assert.match(doc.getElementById('config-action-message').textContent, /配置已保存/);
     assert.equal(doc.getElementById('delay-input').disabled, false);
-    assert.equal(doc.getElementById('quick-switch-skip-audio').disabled, false);
+    assert.equal(doc.getElementById('switch-skip-audio').disabled, false);
     assert.equal(doc.getElementById('apply-config').disabled, true);
     setDraftInput(doc, 'delay-input', '1400');
     assert.equal(doc.getElementById('apply-config').disabled, false);
@@ -1622,4 +1539,338 @@ test('an older status response cannot overwrite a newer confirmed configuration 
     assert.match(doc.getElementById('config-draft-state').textContent, /与设备一致/);
     assert.equal(doc.getElementById('apply-config').disabled, true);
   } finally { gate.resolve(structuredClone(status)); ui.destroy(); }
+});
+
+
+function appSwitch(doc, pkg = 'com.example.game') {
+  return doc.querySelectorAll('.switch[data-pkg="' + pkg + '"]')[0];
+}
+
+function stageManual(doc, list, pkg) {
+  doc.getElementById('manual-pkg-list').value = list;
+  doc.getElementById('manual-pkg-input').value = pkg;
+  doc.getElementById('manual-pkg-form').dispatchEvent({ type: 'submit' });
+}
+
+test('page-local action cards follow their editable content and app search does not inherit a vertical 200px basis', () => {
+  const html = readFileSync(new URL('../module/webroot/index.html', import.meta.url), 'utf8');
+  const css = readFileSync(new URL('../module/webroot/style.css', import.meta.url), 'utf8');
+  const home = html.slice(html.indexOf('id="panel-apps"'), html.indexOf('id="panel-logs"'));
+  const policy = html.slice(html.indexOf('id="panel-policy"'), html.indexOf('<nav class="bottom-bar"'));
+  assert.doesNotMatch(home, /quick-config|data-config-key|data-mode-option|data-delay|apply-config/);
+  assert.ok(home.indexOf('id="lists-actions"') > home.indexOf('id="apps-pagination"'));
+  assert.ok(policy.indexOf('id="config-actions"') > policy.indexOf('id="btn-reset-config"'));
+  assert.equal((html.match(/id="apply-(?:config|lists)"/g) || []).length, 2);
+  assert.match(css, /\.filter-controls\s*>\s*\.search-wrap\s*\{[^}]*flex:\s*0 0 auto;[^}]*min-height:\s*40px;/);
+});
+
+test('apply-lists canonicalizes full snapshots and rejects invalid or changing array inputs', async () => {
+  const status = makeValidStatus();
+  const base = statusLists(status);
+  const desired = { whitelist: ['com.zeta.app', 'com.alpha.app'], blacklist: [] };
+  assert.equal(buildCommand('apply-lists', [base, desired]),
+    "/system/bin/sh /data/adb/modules/swipereaper/control.sh apply-lists whitelist false 'com.tencent.mm' 'com.example.bloat' 'com.alpha.app,com.zeta.app' ''");
+  for (const whitelist of [
+    new Array(1), ['com.example.app', 'com.example.app'], ['com.example.app;echo bad'],
+    Array.from({ length: 1025 }, (_, i) => 'com.a.p' + i),
+    Array.from({ length: 80 }, (_, i) => 'com.' + 'a'.repeat(210) + i),
+  ]) assert.throws(() => buildCommand('apply-lists', [base, { whitelist, blacklist: [] }]));
+  assert.throws(() => buildCommand('apply-lists', [{ ...base, mode: 'whitelist extra' }, desired]));
+  assert.throws(() => buildCommand('apply-lists', [{ ...base, extra: true }, desired]));
+  const changing = [];
+  let reads = 0;
+  Object.defineProperty(changing, 0, { enumerable: true, get() {
+    reads += 1;
+    return reads === 1 ? 'com.example.safe' : 'com.example.unsafe;echo bad';
+  } });
+  changing.every = () => true;
+  changing.slice = () => ['com.example.unsafe;echo bad'];
+  assert.match(buildCommand('apply-lists', [base, { whitelist: changing, blacklist: [] }]), /'com\.example\.safe' ''$/);
+  assert.equal(reads, 1);
+
+  const snapshot = { mode: base.mode, allowSystemApps: base.allowSystemApps, whitelist: desired.whitelist.slice().sort(), blacklist: [] };
+  let response = { ok: true, changed: true, ...snapshot };
+  const api = createApiClient(async () => ({ errno: response.ok ? 0 : 1, stdout: JSON.stringify(response) }), () => true);
+  assert.deepEqual(await api('apply-lists', base, desired), response);
+  response = { ok: false, code: 'LISTS_CONFLICT', message: '名单已变化', ...snapshot };
+  await assert.rejects(() => api('apply-lists', base, desired), error => {
+    assert.equal(error.code, 'LISTS_CONFLICT');
+    assert.deepEqual(error.whitelist, snapshot.whitelist);
+    return true;
+  });
+  response = { ...response, whitelist: ['invalid'] };
+  await assert.rejects(() => api('apply-lists', base, desired), error => {
+    assert.equal(error.code, 'LISTS_CONFLICT');
+    assert.equal(error.whitelist, undefined);
+    return true;
+  });
+  response = { ok: true, ...snapshot };
+  await assert.rejects(() => api('apply-lists', base, desired), /未确认名单保存成功/);
+});
+
+test('list edits are local and both page drafts survive header refresh and independent applies', async () => {
+  const f = await mountDraftFixture();
+  const { doc, ui, status, calls } = f;
+  try {
+    const baseline = statusLists(status);
+    appSwitch(doc).click();
+    assert.equal(appSwitch(doc).getAttribute('aria-checked'), 'true');
+    assert.ok(!status.whitelist.includes('com.example.game'));
+    appSwitch(doc).click();
+    assert.equal(doc.getElementById('apply-lists').disabled, true);
+    assert.equal(mutations(calls).length, 0);
+    appSwitch(doc).click();
+    stageManual(doc, 'blacklist', 'com.vendor.extra');
+    assert.match(doc.getElementById('lists-pending').textContent, /黑名单 · 加入com.vendor.extra/);
+    setDraftInput(doc, 'delay-input', '1400');
+    doc.getElementById('tab-logs').click();
+    doc.getElementById('refresh').click();
+    await waitForUi(() => !doc.getElementById('refresh').disabled);
+    assert.equal(appSwitch(doc).getAttribute('aria-checked'), 'true');
+    assert.equal(doc.getElementById('delay-input').value, '1400');
+    assert.match(doc.getElementById('lists-draft-state').textContent, /2 项未应用/);
+    assert.equal(mutations(calls).length, 0);
+    doc.getElementById('apply-lists').click();
+    await waitForUi(() => /名单已保存/.test(doc.getElementById('lists-action-message').textContent) && !doc.getElementById('refresh').disabled);
+    assert.deepEqual(mutations(calls)[0], ['apply-lists', baseline, {
+      whitelist: ['com.example.game', 'com.tencent.mm'], blacklist: ['com.example.bloat', 'com.vendor.extra'],
+    }]);
+    assert.equal(doc.getElementById('delay-input').value, '1400');
+    assert.equal(status.config.delayMs, 800);
+    assert.equal(doc.getElementById('apply-lists').disabled, true);
+    assert.equal(doc.getElementById('lists-pending').hidden, true);
+    assert.doesNotMatch(doc.getElementById('apps-list').textContent, /未应用/);
+    appSwitch(doc).click();
+    doc.getElementById('apply-config').click();
+    await waitForUi(() => /配置已保存/.test(doc.getElementById('config-action-message').textContent) && !doc.getElementById('refresh').disabled);
+    assert.equal(status.config.delayMs, 1400);
+    assert.equal(appSwitch(doc).getAttribute('aria-checked'), 'false');
+    assert.match(doc.getElementById('lists-draft-state').textContent, /1 项未应用/);
+    assert.equal(doc.getElementById('apply-lists').disabled, false);
+  } finally { ui.destroy(); }
+});
+
+test('manual entries absent from installed apps remain reviewable and individually undoable', async () => {
+  const f = await mountDraftFixture();
+  try {
+    stageManual(f.doc, 'whitelist', 'com.example.unknown');
+    stageManual(f.doc, 'blacklist', 'com.example.other');
+    const pending = f.doc.getElementById('lists-pending');
+    assert.match(pending.textContent, /白名单 · 加入com.example.unknown/);
+    assert.match(pending.textContent, /黑名单 · 加入com.example.other/);
+    const undo = pending.querySelectorAll('[data-pkg="com.example.unknown"]')[0];
+    assert.ok(undo);
+    undo.click();
+    assert.doesNotMatch(pending.textContent, /com.example.unknown/);
+    assert.match(pending.textContent, /com.example.other/);
+    assert.match(f.doc.getElementById('lists-draft-state').textContent, /1 项未应用/);
+    assert.equal(mutations(f.calls).length, 0);
+    pending.querySelectorAll('[data-undo-selected]')[0].click();
+    assert.equal(pending.hidden, true);
+    assert.equal(f.doc.getElementById('apply-lists').disabled, true);
+  } finally { f.ui.destroy(); }
+});
+
+
+test('each page refresh replaces only its own draft and edits during a list refresh survive', async () => {
+  const f = await mountDraftFixture();
+  const { doc, ui, status } = f;
+  const gate = deferred();
+  try {
+    appSwitch(doc).click();
+    setDraftInput(doc, 'delay-input', '1200');
+    doc.getElementById('refresh-lists').click();
+    doc.getElementById('refresh-config').click();
+    assert.equal(doc.getElementById('lists-refresh-hint').hidden, false);
+    assert.equal(doc.getElementById('config-refresh-hint').hidden, false);
+    doc.getElementById('cancel-lists-refresh').click();
+    assert.equal(doc.getElementById('lists-refresh-hint').hidden, true);
+    assert.equal(doc.getElementById('config-refresh-hint').hidden, false);
+    doc.getElementById('cancel-config-refresh').click();
+    doc.getElementById('refresh-lists').click();
+    doc.getElementById('refresh-lists').click();
+    await waitForUi(() => /已从设备重新读取名单/.test(doc.getElementById('lists-action-message').textContent) && !doc.getElementById('refresh').disabled);
+    assert.equal(appSwitch(doc).getAttribute('aria-checked'), 'false');
+    assert.equal(doc.getElementById('delay-input').value, '1200');
+    appSwitch(doc).click();
+    doc.getElementById('refresh-config').click();
+    doc.getElementById('refresh-config').click();
+    await waitForUi(() => doc.getElementById('delay-input').value === '800' && !doc.getElementById('refresh').disabled);
+    assert.equal(appSwitch(doc).getAttribute('aria-checked'), 'true');
+    f.onStatus = () => gate.promise;
+    doc.getElementById('refresh-lists').click();
+    doc.getElementById('refresh-lists').click();
+    assert.equal(appSwitch(doc, 'com.tencent.mm').disabled, false);
+    appSwitch(doc, 'com.tencent.mm').click();
+    gate.resolve(structuredClone(status));
+    await waitForUi(() => /新编辑已保留/.test(doc.getElementById('lists-action-message').textContent));
+    assert.equal(appSwitch(doc).getAttribute('aria-checked'), 'true');
+    assert.equal(appSwitch(doc, 'com.tencent.mm').getAttribute('aria-checked'), 'false');
+    assert.match(doc.getElementById('lists-draft-state').textContent, /2 项未应用/);
+  } finally { gate.resolve(structuredClone(status)); ui.destroy(); }
+});
+
+test('list write failures preserve drafts and an applied routing policy change requires explicit list refresh', async () => {
+  const f = await mountDraftFixture();
+  const { doc, ui, status, calls } = f;
+  try {
+    const baseline = statusLists(status);
+    appSwitch(doc).click();
+    for (const code of ['LOCK_BUSY', 'LISTS_WRITE_FAILED', 'PROTECTED_PACKAGE', 'LISTS_CONFLICT']) {
+      f.onApplyLists = async base => {
+        assert.deepEqual(base, baseline);
+        const error = new Error('backend ' + code);
+        error.code = code;
+        throw error;
+      };
+      doc.getElementById('apply-lists').click();
+      await waitForUi(() => !/正在保存/.test(doc.getElementById('lists-action-message').textContent));
+      assert.equal(appSwitch(doc).getAttribute('aria-checked'), 'true');
+      assert.deepEqual(statusLists(status), baseline);
+      assert.equal(doc.getElementById('apply-lists').disabled, code === 'LISTS_CONFLICT');
+      await ui.syncStatus({ silent: true });
+      assert.equal(appSwitch(doc).getAttribute('aria-checked'), 'true');
+    }
+    assert.equal(mutations(calls).length, 4);
+    doc.getElementById('refresh-lists').click();
+    doc.getElementById('refresh-lists').click();
+    await waitForUi(() => !doc.getElementById('refresh').disabled && appSwitch(doc).getAttribute('aria-checked') === 'false');
+    appSwitch(doc).click();
+    doc.querySelectorAll('.mode-seg-btn[data-mode-option="blacklist"]')[0].click();
+    assert.equal(appSwitch(doc).dataset.listKey, 'whitelist');
+    doc.getElementById('apply-config').click();
+    await waitForUi(() => status.config.mode === 'blacklist' && !doc.getElementById('refresh').disabled);
+    assert.equal(appSwitch(doc).dataset.listKey, 'whitelist');
+    assert.equal(appSwitch(doc).getAttribute('aria-checked'), 'true');
+    assert.equal(doc.getElementById('apply-lists').disabled, true);
+    assert.match(doc.getElementById('lists-draft-hint').textContent, /草稿已保留/);
+    doc.getElementById('refresh-lists').click();
+    doc.getElementById('refresh-lists').click();
+    await waitForUi(() => !doc.getElementById('refresh').disabled && appSwitch(doc).dataset.listKey === 'blacklist');
+    assert.equal(appSwitch(doc).getAttribute('aria-checked'), 'false');
+  } finally { ui.destroy(); }
+});
+
+test('list refresh failure preserves edits and oversized existing lists stay readable without truncation', async () => {
+  const f = await mountDraftFixture();
+  try {
+    appSwitch(f.doc).click();
+    f.onStatus = async () => { throw new Error('读取设备失败'); };
+    f.doc.getElementById('refresh-lists').click();
+    f.doc.getElementById('refresh-lists').click();
+    await waitForUi(() => /刷新失败/.test(f.doc.getElementById('lists-action-message').textContent));
+    assert.equal(appSwitch(f.doc).getAttribute('aria-checked'), 'true');
+    assert.equal(f.doc.getElementById('apply-lists').disabled, false);
+  } finally { f.ui.destroy(); }
+  const whitelist = Array.from({ length: 1025 }, (_, i) => 'com.a.p' + i);
+  assert.doesNotThrow(() => validateStatus(makeValidStatus({ whitelist })));
+  const large = await mountDraftFixture({ status: { whitelist } });
+  try {
+    assert.equal(large.doc.getElementById('daemon-status').textContent, '监听运行中');
+    assert.equal(large.doc.getElementById('list-count').textContent, '1025');
+    assert.equal(large.doc.getElementById('apply-lists').disabled, true);
+    assert.match(large.doc.getElementById('lists-draft-hint').textContent, /完整保留/);
+    assert.equal(large.status.whitelist.length, 1025);
+    setDraftInput(large.doc, 'delay-input', '900');
+    assert.equal(large.doc.getElementById('apply-config').disabled, false);
+  } finally { large.ui.destroy(); }
+});
+
+test('an old status read cannot overwrite a confirmed list save and reads leave list editing enabled', async () => {
+  const f = await mountDraftFixture();
+  const gate = deferred();
+  const applyGate = deferred();
+  try {
+    const oldStatus = structuredClone(f.status);
+    f.onStatus = () => gate.promise;
+    const read = f.ui.syncStatus({ silent: true });
+    assert.equal(appSwitch(f.doc).disabled, false);
+    appSwitch(f.doc).click();
+    f.onApplyLists = async (_, desired) => { await applyGate.promise; return saveMockLists(f.status, desired); };
+    f.doc.getElementById('apply-lists').click();
+    f.doc.getElementById('apply-lists').click();
+    appSwitch(f.doc).click();
+    stageManual(f.doc, 'blacklist', 'com.vendor.blocked');
+    assert.equal(mutations(f.calls).length, 1);
+    assert.equal(appSwitch(f.doc).getAttribute('aria-checked'), 'true');
+    assert.equal(f.doc.getElementById('manual-pkg-input').disabled, true);
+    applyGate.resolve();
+    await waitForUi(() => /名单已保存/.test(f.doc.getElementById('lists-action-message').textContent));
+    gate.resolve(oldStatus);
+    await read;
+    assert.equal(appSwitch(f.doc).getAttribute('aria-checked'), 'true');
+    assert.match(f.doc.getElementById('lists-draft-state').textContent, /与设备一致/);
+    assert.equal(f.doc.getElementById('list-count').textContent, '2');
+    assert.equal(f.doc.getElementById('apply-lists').disabled, true);
+  } finally { applyGate.resolve(); gate.resolve(structuredClone(f.status)); f.ui.destroy(); }
+});
+
+
+test('list batch and pause retries remain FIFO and idempotent after late successful bridge responses', async () => {
+  const doc = createFakeDoc();
+  const status = makeValidStatus({ whitelist: [], blacklist: [] });
+  const apps = makeValidApps();
+  const writes = [];
+  const gates = [];
+  let nextDelay = null;
+  let active = 0;
+  let maxConcurrent = 0;
+  const client = createApiClient(async shell => {
+    active += 1;
+    maxConcurrent = Math.max(maxConcurrent, active);
+    try {
+      const tokens = shell.match(/'[^']*'|\S+/g).map(token => token.startsWith("'") ? token.slice(1, -1) : token);
+      const [command, ...args] = tokens.slice(2);
+      if (command === 'status') return { errno: 0, stdout: JSON.stringify(status) };
+      if (command === 'apps') return { errno: 0, stdout: JSON.stringify(apps) };
+      writes.push([command, ...args]);
+      let response;
+      if (command === 'apply-lists') {
+        const list = value => value ? value.split(',') : [];
+        const [mode, system, baseWhite, baseBlack, white, black] = args;
+        const desired = { whitelist: list(white), blacklist: list(black) };
+        const current = statusLists(status);
+        if (mode !== current.mode || (system === 'true') !== current.allowSystemApps
+            || (JSON.stringify([desired.whitelist, desired.blacklist]) !== JSON.stringify([current.whitelist, current.blacklist])
+            && JSON.stringify([list(baseWhite), list(baseBlack)]) !== JSON.stringify([current.whitelist, current.blacklist]))) {
+          return { errno: 1, stdout: JSON.stringify({ ok: false, code: 'LISTS_CONFLICT', message: '名单变化', ...current }) };
+        }
+        response = saveMockLists(status, desired);
+      } else if (command === 'set-paused') {
+        status.daemon.paused = args[0] === 'true';
+        response = { ok: true };
+      } else throw new Error('Unexpected mutation ' + command);
+      const delay = nextDelay;
+      if (delay) { nextDelay = null; delay.entered.resolve(); await delay.gate.promise; }
+      return { errno: 0, stdout: JSON.stringify(response) };
+    } finally { active -= 1; }
+  }, () => true, { timeoutMs: 45 });
+  const ui = mountApp(doc, client, { autoPollMs: 0 });
+  try {
+    await waitForUi(() => !doc.getElementById('refresh').disabled);
+    for (const action of ['add', 'remove', 'pause']) {
+      const delay = { entered: deferred(), gate: deferred() };
+      gates.push(delay.gate);
+      nextDelay = delay;
+      if (action !== 'pause') appSwitch(doc).click();
+      const button = doc.getElementById(action === 'pause' ? 'btn-pause' : 'apply-lists');
+      const message = doc.getElementById(action === 'pause' ? 'error-banner' : 'lists-action-message');
+      const before = writes.length;
+      button.click();
+      await delay.entered.promise;
+      await waitForUi(() => /超时/.test(message.textContent) && !button.disabled);
+      button.click();
+      assert.equal(writes.length, before + 1);
+      delay.gate.resolve();
+      await waitForUi(() => writes.length === before + 2 && !doc.getElementById('refresh').disabled);
+      assert.deepEqual(writes[before + 1], writes[before]);
+      if (action === 'pause') assert.equal(status.daemon.paused, true);
+      else {
+        assert.equal(status.whitelist.includes('com.example.game'), action === 'add');
+        assert.equal(appSwitch(doc).getAttribute('aria-checked'), String(action === 'add'));
+        assert.equal(doc.getElementById('apply-lists').disabled, true);
+      }
+    }
+    assert.equal(maxConcurrent, 1);
+  } finally { for (const gate of gates) gate.resolve(); ui.destroy(); }
 });

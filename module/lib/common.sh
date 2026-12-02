@@ -15,6 +15,8 @@ _SR_CTL_LOCK_HELD=0
 _SR_CTL_LOCK_OWNER=""
 _SR_REAPER_HELD=0
 _SR_IO_LOCK_HELD=0
+_SR_LISTS_LOCK_HELD=0
+_SR_LISTS_RECOVERY_FAILED=0
 _SR_LOCK_MODE=""
 _SR_FLOCK_CHECKED=0
 _SR_FLOCK_IMPL=""
@@ -544,6 +546,11 @@ sr_lock_acquire() {
         done
         _SR_LOCK_MODE="flock"
         _SR_CTL_LOCK_HELD=1
+        if ! sr_recover_lists_transaction; then
+            _SR_LISTS_RECOVERY_FAILED=1
+            sr_lock_release
+            return 2
+        fi
         return 0
     fi
 
@@ -556,6 +563,11 @@ sr_lock_acquire() {
             if _sr_write_lock_pid "$_sr_lock_dir"; then
                 _SR_LOCK_MODE="mkdir"
                 _SR_CTL_LOCK_HELD=1
+                if ! sr_recover_lists_transaction; then
+                    _SR_LISTS_RECOVERY_FAILED=1
+                    sr_lock_release
+                    return 2
+                fi
                 return 0
             fi
             rm -rf "$_sr_lock_dir" 2>/dev/null || true
@@ -596,6 +608,7 @@ sr_lock_acquire() {
 }
 
 sr_lock_release() {
+    sr_lists_lock_release
     if [ "$_SR_REAPER_HELD" = 1 ]; then
         rmdir "$STATE/.ctl.lock.reap" 2>/dev/null || true
         _SR_REAPER_HELD=0
@@ -772,20 +785,26 @@ sr_trim_config_space() {
 # Read the file once before shell read/command substitution can discard NULs.
 # A byte-oriented POSIX sed state machine accepts complete UTF-8 codepoints.
 # Prefix valid lines so a terminal error marker cannot be confused with content.
-sr_read_config_source() {
-    _sr_conf="$STATE/config.conf"
-    [ -f "$_sr_conf" ] && [ -r "$_sr_conf" ] && [ -s "$_sr_conf" ] \
+sr_read_utf8_source() {
+    _sr_conf=$1
+    [ -f "$_sr_conf" ] && [ -r "$_sr_conf" ] \
         && [ ! -L "$_sr_conf" ] || return 1
     _sr_utf8_script=$(printf 'h\n:valid\ns/^[\001-\177][\001-\177]*//\nt valid\ns/^[\302-\337][\200-\277]//\nt valid\ns/^\340[\240-\277][\200-\277]//\nt valid\ns/^[\341-\354\356-\357][\200-\277][\200-\277]//\nt valid\ns/^\355[\200-\237][\200-\277]//\nt valid\ns/^\360[\220-\277][\200-\277][\200-\277]//\nt valid\ns/^[\361-\363][\200-\277][\200-\277][\200-\277]//\nt valid\ns/^\364[\200-\217][\200-\277][\200-\277]//\nt valid\n/^$/ {\ng\ns/^/V/\np\nb\n}\ns/.*/E/\np\nq\n')
-    _SR_CONFIG_SOURCE=$(
+    _SR_UTF8_SOURCE=$(
         { LC_ALL=C tr '\000' '\377' < "$_sr_conf" || printf '\377'; } \
             | LC_ALL=C sed -n "$_sr_utf8_script"
     ) || return 1
     _sr_source_newline='
 '
-    case "$_SR_CONFIG_SOURCE" in
-        ''|E|*"$_sr_source_newline"E) return 1 ;;
+    case "$_SR_UTF8_SOURCE" in
+        E|*"$_sr_source_newline"E) return 1 ;;
     esac
+}
+
+sr_read_config_source() {
+    sr_read_utf8_source "$STATE/config.conf" || return 1
+    [ -n "$_SR_UTF8_SOURCE" ] || return 1
+    _SR_CONFIG_SOURCE=$_SR_UTF8_SOURCE
 }
 
 # One open/read produces both the status values and their semantic CAS revision.
@@ -1015,20 +1034,173 @@ EOF
     mv -f "$_sr_tmp" "$_sr_conf" || { rm -f "$_sr_tmp" 2>/dev/null || true; return 1; }
 }
 
+# CSV is the bounded, canonical wire format for a complete list snapshot.
+# ASCII package names cannot contain commas, whitespace, or shell punctuation.
+sr_valid_list_csv() {
+    [ "${#1}" -le 16384 ] || return 1
+    [ -n "$1" ] || return 0
+    case "$1" in ,*|*,|*,,*|*[!A-Za-z0-9_.,]*) return 1 ;; esac
+    _sr_csv_rest=$1
+    _sr_csv_count=0
+    while [ -n "$_sr_csv_rest" ]; do
+        case "$_sr_csv_rest" in
+            *,*) _sr_csv_pkg=${_sr_csv_rest%%,*}; _sr_csv_rest=${_sr_csv_rest#*,} ;;
+            *) _sr_csv_pkg=$_sr_csv_rest; _sr_csv_rest='' ;;
+        esac
+        sr_valid_pkg "$_sr_csv_pkg" || return 1
+        _sr_csv_count=$((_sr_csv_count + 1))
+        [ "$_sr_csv_count" -le 1024 ] || return 1
+    done
+    _sr_csv_sorted=$(printf '%s' "$1" | tr ',' '\n' | LC_ALL=C sort -u) || return 1
+    _sr_csv_sorted=$(printf '%s' "$_sr_csv_sorted" | tr '\n' ',') || return 1
+    [ "$_sr_csv_sorted" = "$1" ]
+}
+
+# Reject damaged UTF-8/partial reads; trim exactly the same Unicode spaces as Rust.
+# Empty source is an intentional empty list, and comments are not list entries.
+sr_read_list_csv() {
+    sr_read_utf8_source "$1" || return 1
+    _sr_csv_lines=$(
+        while IFS= read -r _sr_csv_line; do
+            _sr_csv_line=${_sr_csv_line#V}
+            sr_trim_config_space "${_sr_csv_line%%#*}"
+            sr_valid_pkg "$_sr_trimmed" || continue
+            printf '%s\n' "$_sr_trimmed"
+        done <<EOF
+$_SR_UTF8_SOURCE
+EOF
+    ) || return 1
+    _sr_csv_lines=$(printf '%s\n' "$_sr_csv_lines" | LC_ALL=C sort -u) || return 1
+    _SR_LIST_CSV=$(printf '%s' "$_sr_csv_lines" | tr '\n' ',') || return 1
+}
+
+sr_read_lists_snapshot() {
+    sr_read_list_csv "$STATE/whitelist.txt" || return 1
+    _SR_LIST_WHITE=$_SR_LIST_CSV
+    sr_read_list_csv "$STATE/blacklist.txt" || return 1
+    _SR_LIST_BLACK=$_SR_LIST_CSV
+}
+
 sr_list_entries() {
-    _sr_file=$1
-    if [ ! -r "$_sr_file" ] || [ -L "$_sr_file" ]; then
+    sr_read_list_csv "$1" || return 1
+    [ -n "$_SR_LIST_CSV" ] || return 0
+    printf '%s\n' "$_SR_LIST_CSV" | tr ',' '\n'
+}
+
+sr_mktemp_lists_dir() {
+    if command -v mktemp >/dev/null 2>&1; then
+        (umask 077 && mktemp -d "$STATE/.lists.stage.XXXXXX" 2>/dev/null) && return 0
+    fi
+    _sr_tx_n=0
+    while [ "$_sr_tx_n" -lt 16 ]; do
+        _sr_tx_candidate="$STATE/.lists.stage.$$.$_sr_tx_n"
+        if (umask 077 && mkdir "$_sr_tx_candidate") 2>/dev/null; then
+            printf '%s\n' "$_sr_tx_candidate"
+            return 0
+        fi
+        _sr_tx_n=$((_sr_tx_n + 1))
+    done
+    return 1
+}
+
+# A dedicated short-lived lock avoids a lifecycle deadlock: stop/restart holds
+# .ctl.lock while waiting for the daemon, so daemon readers must never take it.
+sr_lists_lock_acquire() {
+    _sr_has_flock || return 1
+    _sr_list_lock="$STATE/.lists.lock"
+    [ ! -L "$_sr_list_lock" ] || return 1
+    [ ! -e "$_sr_list_lock" ] || [ -f "$_sr_list_lock" ] || return 1
+    _sr_list_umask=$(umask)
+    umask 077
+    exec 7>>"$_sr_list_lock" || { umask "$_sr_list_umask"; return 1; }
+    umask "$_sr_list_umask"
+    _sr_list_tries=0
+    while ! _sr_run_flock -x -n 7 2>/dev/null; do
+        if [ "$_sr_list_tries" -ge 30 ]; then
+            exec 7>&- 2>/dev/null || true
+            return 1
+        fi
+        if sr_sleep_tick; then
+            _sr_list_tries=$((_sr_list_tries + 1))
+        else
+            _sr_list_tries=$((_sr_list_tries + 10))
+        fi
+    done
+    _SR_LISTS_LOCK_HELD=1
+}
+
+sr_lists_lock_release() {
+    [ "${_SR_LISTS_LOCK_HELD:-0}" = 1 ] || return 0
+    _sr_run_flock -u 7 2>/dev/null || true
+    exec 7>&- 2>/dev/null || true
+    _SR_LISTS_LOCK_HELD=0
+}
+
+# Called after acquiring .ctl.lock, before any writer (including legacy writers)
+# can touch policy files. The journal contains the two complete old raw files.
+sr_recover_lists_transaction() {
+    _sr_pending="$STATE/.lists.pending"
+    if [ ! -e "$_sr_pending" ] && [ ! -L "$_sr_pending" ]; then return 0; fi
+    [ -d "$_sr_pending" ] && [ ! -L "$_sr_pending" ] || return 1
+    [ "$_SR_LOCK_MODE" = flock ] || return 1
+    _sr_recover_owns_lock=0
+    if [ "${_SR_LISTS_LOCK_HELD:-0}" != 1 ]; then
+        sr_lists_lock_acquire || return 1
+        _sr_recover_owns_lock=1
+    fi
+    _sr_recover_ok=0
+    if sr_read_list_csv "$_sr_pending/whitelist.txt" \
+        && sr_read_list_csv "$_sr_pending/blacklist.txt" \
+        && sr_atomic_copy_file "$_sr_pending/whitelist.txt" "$STATE/whitelist.txt" 600 \
+        && sr_atomic_copy_file "$_sr_pending/blacklist.txt" "$STATE/blacklist.txt" 600; then
+        _sr_recover_dir=$(sr_mktemp_lists_dir) || _sr_recover_dir=''
+        if [ -n "$_sr_recover_dir" ] && rmdir "$_sr_recover_dir" \
+            && mv "$_sr_pending" "$_sr_recover_dir"; then
+            rm -rf "$_sr_recover_dir" 2>/dev/null || true
+            _sr_recover_ok=1
+        fi
+    fi
+    if [ "$_sr_recover_owns_lock" = 1 ]; then sr_lists_lock_release; fi
+    [ "$_sr_recover_ok" = 1 ]
+}
+
+# The transaction commit point is moving the whole pending directory away.
+# A killed writer leaves it in place; daemon readers use its old pair until
+# the next bridge operation restores those files under both locks.
+sr_write_lists_snapshot() {
+    _sr_tx_white=$1
+    _sr_tx_black=$2
+    _sr_tx_white_text=$(printf '%s' "$_sr_tx_white" | tr ',' '\n') || return 1
+    _sr_tx_black_text=$(printf '%s' "$_sr_tx_black" | tr ',' '\n') || return 1
+    sr_lists_lock_acquire || return 1
+    _sr_tx_dir=$(sr_mktemp_lists_dir) || { sr_lists_lock_release; return 1; }
+    if ! cp "$STATE/whitelist.txt" "$_sr_tx_dir/whitelist.txt" \
+        || ! cp "$STATE/blacklist.txt" "$_sr_tx_dir/blacklist.txt" \
+        || ! chmod 600 "$_sr_tx_dir/whitelist.txt" "$_sr_tx_dir/blacklist.txt" \
+        || ! sr_read_list_csv "$_sr_tx_dir/whitelist.txt" \
+        || [ "$_SR_LIST_CSV" != "$_SR_LIST_WHITE" ] \
+        || ! sr_read_list_csv "$_sr_tx_dir/blacklist.txt" \
+        || [ "$_SR_LIST_CSV" != "$_SR_LIST_BLACK" ] \
+        || [ -e "$STATE/.lists.pending" ] || [ -L "$STATE/.lists.pending" ] \
+        || ! mv "$_sr_tx_dir" "$STATE/.lists.pending"; then
+        rm -rf "$_sr_tx_dir" 2>/dev/null || true
+        sr_lists_lock_release
+        return 1
+    fi
+    if sr_atomic_write_text "$STATE/whitelist.txt" "$_sr_tx_white_text" 600 \
+        && sr_atomic_write_text "$STATE/blacklist.txt" "$_sr_tx_black_text" 600 \
+        && mv "$STATE/.lists.pending" "$_sr_tx_dir"; then
+        rm -rf "$_sr_tx_dir" 2>/dev/null || true
+        sr_lists_lock_release
         return 0
     fi
-    tr -d '\r' < "$_sr_file" 2>/dev/null \
-        | sed 's/#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//' \
-        | while IFS= read -r _sr_clean || [ -n "$_sr_clean" ]; do
-            [ -n "$_sr_clean" ] || continue
-            if sr_valid_pkg "$_sr_clean"; then
-                printf '%s\n' "$_sr_clean"
-            fi
-        done
+    # Do not release a half-written pair as committed. Failed rollback leaves
+    # the journal visible and readable by the daemon, with an explicit error.
+    if ! sr_recover_lists_transaction; then _SR_LISTS_RECOVERY_FAILED=1; fi
+    sr_lists_lock_release
+    return 1
 }
+
 
 sr_list_contains() {
     _sr_file=$1
