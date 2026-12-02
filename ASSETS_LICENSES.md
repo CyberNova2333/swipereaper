@@ -5,8 +5,9 @@
 **项目名称：** `SwipeReaper`  
 **开发、维护或联合推出主体：** `CyberNova`  
 **上游仓库地址：** `https://github.com/CyberNova2333/swipereaper`  
-**所对应的仓库版本及发行物：** `main` 分支（v1.0.0 初始完整实现与合规工作树）  
-**记录覆盖范围及尚未核实部分：** 已核实本仓库全部受版本控制源码与载荷，包括 `daemon/`（Rust 原生守护进程）、`module/`（Magisk / KernelSU / APatch 跨框架脚本、MD3 Monet WebUI 第一方代码、默认配置模板）、`module/webroot/vendor/`（上游 `kernelsu` JS 库 v3.3.0，`Apache-2.0`）、`tests/`、`build.sh`、`Makefile`、`.github/` 及文档文件。未核实/不随仓分发范围：Android NDK / Bionic 静态链接 sysroot 及宿主设备系统组件（`/system/bin/logcat`、`dumpsys`、`am`、`pm`、`settings`、BusyBox）。  
+**所对应的仓库版本及发行物：** `main` 分支工作树；源码默认版本见 `module/module.prop`，构建覆盖后的实际发行版本及编号见包内 `module.prop` 与 `licenses/build-toolchains.txt`
+**记录覆盖范围及尚未核实部分：** 已核实本仓库全部受版本控制源码与载荷，包括 `daemon/`（Rust 原生守护进程）、`module/`（Magisk / KernelSU / APatch 跨框架脚本、MD3 Monet WebUI 第一方代码、默认配置模板）、`module/webroot/vendor/`（上游 `kernelsu` JS 库 v3.3.0，`Apache-2.0`）、`tests/`、`scripts/version.sh`、`build.sh`、`Makefile`、`.github/` 及文档文件。构建时使用的 Android NDK / Bionic 与 Rust 标准库不以源码副本存入本仓，但其运行库材料可能静态链接进发行二进制；构建脚本随包复制实际工具链声明并记录版本（见 `C-02`、`C-03`）。宿主设备组件不随包分发（`/system/bin/logcat`、`dumpsys`、`am`、`pm`、`settings`、BusyBox）。
+
 **清单最后更新日期：** `2026-12-02`  
 **配套附加条款：** [中文完整文本](./LICENSE-ADDITIONAL_TERMS-zh-CN.md)；[英文参考译文](./LICENSE-ADDITIONAL_TERMS-en.md)；[工程实施指南](./IMPLEMENTATION-GUIDE.zh-en.md)
 
@@ -59,6 +60,9 @@
 | 工具记录编号及工具类别或名称 | 技术账户、机器人或环境标识 | 经核实的使用、控制或提交上下文 | 辅助范围及相关提交或材料 | 实际主体或组件记录关联 | 核实情况与必要说明 |
 | --- | --- | --- | --- | --- | --- |
 | `T-01`；gemini-code-assist（AI 编程辅助工具） | `200291788+gemini-code-assist@users.noreply.github.com`（https://github.com/apps/gemini-code-assist） | 在人类维护者（`P-01` CyberNova）指令、审阅与提交操作下参与工程辅助（Git 字段角色：Co-authored-by） | 代码草拟、多轮安全/性能审查、测试编写与文档整理（以 Git 历史 `Co-authored-by` 记录为准） | `P-01`（工具本身非版权许可授权主体） | 已核实 Git 历史中存在该工具签名记录；工具及技术账户本身不标注附加条款同意状态，权属与许可依附加条款第 1.4、1.8 款按实际人类权利人及有效许可判断 |
+| `T-02`；Codex（AI 编程辅助工具） | `codex@openai.com` | 在人类维护者（`P-01` CyberNova）指令与提交授权下参与工程辅助（Git 字段角色：Co-authored-by） | 代码审查、回归测试、修复、构建发版与文档同步（以 Git 历史 `Co-authored-by` 记录为准） | `P-01`（工具本身非版权许可授权主体） | 工具及技术账户本身不标注附加条款同意状态，权属与许可依附加条款第 1.4、1.8 款按实际人类权利人及有效许可判断 |
+
+本次独立审查与修复通过 ChatGPT 中的 Codex 辅助，使用 AgentDock 与 GitHub 集成读取和修改维护者工作区。该工具记录不增加人类许可主体，不替代实际 Git 作者和提交者记录。
 
 ## 三、上游基线、依赖与第三方代码组件（含原始作者与贡献者） (Upstream Baselines, Dependencies & Third-Party Code Components)
 
@@ -69,18 +73,24 @@
 | 组件编号及名称 | 类型与实际引入方式 | 仓库位置、发行物位置或调用关系 | 上游来源及所采用版本、提交或归档标识 | 原始作者、版权持有人及相关贡献署名出处 | 实际核实范围与备注 |
 | --- | --- | --- | --- | --- | --- |
 | `C-01`；`kernelsu` JavaScript library | 原样引入的随包前端依赖文件（`index.js` 重命名为 `kernelsu.mjs`，未作代码修改） | `module/webroot/vendor/kernelsu.mjs`（构建后同路径随模块 ZIP 分发于 `webroot/vendor/kernelsu.mjs`） | `https://github.com/tiann/KernelSU`（npm 包 `kernelsu@3.3.0`，`https://registry.npmjs.org/kernelsu/-/kernelsu-3.3.0.tgz`） | weishu / KernelSU contributors（见 `module/webroot/vendor/NOTICE.txt`） | 已核实原文件未修改且同目录完整保留 `LICENSE-kernelsu.txt` 与 `NOTICE.txt`；Rust 守护进程 `daemon/` 为零外部 crate 依赖 |
+| `C-02`；Android NDK / Bionic 与工具链运行库 | 构建时使用 NDK sysroot 与工具链进行静态链接；不 vendoring 其源码 | 发行包 `bin/swipereaperd`；声明位于 `licenses/NOTICE-Android-sysroot.txt`、`licenses/NOTICE-Android-toolchain.txt` | Android NDK，实际版本由 `build.sh` 记录于发行包 `licenses/build-toolchains.txt` | 各组件原始作者与版权声明以本次 NDK 提供的完整 NOTICE 为准 | 随包原样复制构建所用 sysroot / 工具链声明；这是工具链声明集合，不表示集合中每项代码均被链接 |
+| `C-03`；Rust 标准库与工具链运行库 | 使用 Rust 自带标准库及编译运行库，保持 Cargo 零外部依赖 | 发行包 `bin/swipereaperd`；声明位于 `licenses/COPYRIGHT-Rust.html` 及工具链提供的 `licenses/rust/` | Rust stable，实际 `rustc --version` 记录于发行包 `licenses/build-toolchains.txt` | Rust contributors 与所含组件作者，详见构建所用 Rust 的版权及许可证集合 | 优先使用标准库 `COPYRIGHT-library.html`，旧工具链回退完整 `COPYRIGHT.html`；不对第三方材料追加本项目条款 |
 
 ### 3.2 原始许可、本地修改与组合边界
 
 | 组件编号 | 原始部分的有效许可证及完整文本位置 | 本地新增或修改部分及其有效授权 | 构建、链接或交互方式与适用边界 | 原始材料的附加条款状态 |
 | --- | --- | --- | --- | --- |
 | `C-01` | Apache-2.0（`module/webroot/vendor/LICENSE-kernelsu.txt`） | 无本地修改（保持上游 `kernelsu@3.3.0` 原样副本） | 由第一方 ESM 模块 `module/webroot/api.mjs` 在浏览器 WebView 运行期导入调用 `exec` / `getPackagesInfo` / `pm`；Apache-2.0 与 `AGPL-3.0-only` 兼容组合 | `[附加条款：不适用（遵循原上游许可证）]` |
+| `C-02` | 多组件原始许可证，以构建所用 NDK sysroot / 工具链完整 NOTICE 为准 | 不修改其上游代码 | 运行库材料随静态 ELF 分发；完整声明作为构建输入与发行物一并保留 | `[附加条款：不适用（遵循原上游许可证）]` |
+| `C-03` | Rust 标准库及其组件原始许可，以 `COPYRIGHT-Rust.html` 和随附文本为准 | 不修改其上游代码 | 标准库/运行库静态链接；工具链版权材料原样复制，不因 Cargo 无外部依赖而忽略 | `[附加条款：不适用（遵循原上游许可证）]` |
 
 ### 3.3 需保留的许可、NOTICE 与版权声明索引
 
 | 组件编号 | 声明类别及原始出处 | 实际随附或提供位置 | 原许可要求保留的内容和适用范围 | 载体安排说明 |
 | --- | --- | --- | --- | --- |
 | `C-01` | Apache-2.0 完整许可与上游来源声明 | `module/webroot/vendor/LICENSE-kernelsu.txt` 与 `module/webroot/vendor/NOTICE.txt` | 再分发随包脚本或编译/打包发行物时完整保留 `Apache-2.0` 文本及 `NOTICE.txt` | 同目录随源码及构建后模块 ZIP 一并保留 |
+| `C-02` | 构建所用 NDK 的 sysroot `NOTICE` 与根目录 `NOTICE.toolchain` | 发行包 `licenses/NOTICE-Android-sysroot.txt`、`licenses/NOTICE-Android-toolchain.txt` | 完整保留工具链提供的原始声明，具体材料按其原许可处理 | `build.sh` 复制；必需文件缺失则构建失败 |
+| `C-03` | 构建所用 Rust 的 `COPYRIGHT-library.html`（或完整版权文件）与许可证目录 | 发行包 `licenses/COPYRIGHT-Rust.html`、`licenses/rust/` | 完整保留工具链提供的对应版权与许可文本 | `build.sh` 复制并记录工具链版本；必需版权文件缺失则构建失败 |
 
 ## 四、独立美术、字体与项目标识资产 (Independent Artwork, Fonts & Project Identifier Assets)
 

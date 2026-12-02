@@ -11,6 +11,11 @@ on:
         required: false
         type: string
         default: ''
+      version_code:
+        description: '可选 module.prop 整数 versionCode；覆盖为预发布版本时必填，稳定版默认自动推导'
+        required: false
+        type: string
+        default: ''
       prerelease:
         description: '标记为 Pre-release，预发布版本如 1.0.0-rc.1 会自动启用'
         required: false
@@ -36,6 +41,8 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.meta.outputs.version }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+      zip_name: ${{ steps.meta.outputs.zip_name }}
       tag: ${{ steps.meta.outputs.tag }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
@@ -47,6 +54,7 @@ jobs:
       - id: meta
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_VERSION_CODE: ${{ inputs.version_code }}
           MARK_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
@@ -54,15 +62,12 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == tag && -z "$requested" ]]; then
             requested="$GITHUB_REF_NAME"
           fi
-          if [[ -z "$requested" ]]; then
-            requested="$(awk -F= '$1 == "version" { sub(/\r$/, "", $2); print $2; exit }' module/module.prop)"
-          fi
-          version="${requested#v}"
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Invalid semantic version: '$requested'"
-            exit 1
-          fi
-          tag="v$version"
+          RELEASE_VERSION="$requested"
+          RELEASE_VERSION_CODE="$INPUT_VERSION_CODE"
+          . scripts/version.sh
+          sr_resolve_build_version module/module.prop
+          version="$SR_VERSION"
+          tag="$SR_TAG"
           if [[ "$GITHUB_REF_TYPE" == tag && "$tag" != "v${GITHUB_REF_NAME#v}" ]]; then
             echo "::error::The requested version differs from the selected tag ref."
             exit 1
@@ -72,11 +77,11 @@ jobs:
             echo "::error::Tag $tag already points to another commit. Select that tag as the workflow ref to rebuild it."
             exit 1
           fi
-          prerelease=false
-          if [[ "${version%%+*}" == *-* || "$MARK_PRERELEASE" == true ]]; then
+          prerelease="$SR_IS_PRERELEASE"
+          if [[ "$MARK_PRERELEASE" == true ]]; then
             prerelease=true
           fi
-          printf 'version=%s\ntag=%s\nis_prerelease=%s\n' "$version" "$tag" "$prerelease" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\nversion_code=%s\nzip_name=%s\ntag=%s\nis_prerelease=%s\n' "$version" "$SR_VERSION_CODE" "$SR_ZIP_NAME" "$tag" "$prerelease" >> "$GITHUB_OUTPUT"
           printf '发行标签 %s，构建提交 %s\n' "$tag" "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
 
   build:
@@ -85,6 +90,7 @@ jobs:
     uses: ./.github/workflows/checks.yml
     with:
       release_version: ${{ needs.metadata.outputs.version }}
+      release_version_code: ${{ needs.metadata.outputs.version_code }}
 
   publish-release:
     name: 发布 GitHub Release
@@ -112,11 +118,24 @@ jobs:
       - name: 校验 SHA256SUMS 并生成发布说明
         env:
           VERSION: ${{ needs.metadata.outputs.version }}
+          VERSION_CODE: ${{ needs.metadata.outputs.version_code }}
           TAG: ${{ needs.metadata.outputs.tag }}
         run: |
           set -euo pipefail
+          RELEASE_VERSION="$VERSION"
+          RELEASE_VERSION_CODE="$VERSION_CODE"
+          . scripts/version.sh
+          sr_resolve_build_version module/module.prop
+          test "$TAG" = "$SR_TAG"
+          ZIP_NAME="$SR_ZIP_NAME"
+          test -f "dist/$ZIP_NAME"
+          test "$(cat dist/SHA256SUMS)" = "$(cd dist && sha256sum "$ZIP_NAME")"
           (cd dist && sha256sum -c SHA256SUMS)
-          ZIP_NAME="$(basename "$(find dist -maxdepth 1 -type f -name 'SwipeReaper-*.zip' | head -n 1)")"
+          unzip -tq "dist/$ZIP_NAME"
+          TEMP_PROP="$(mktemp)"
+          trap 'rm -f "$TEMP_PROP"' EXIT
+          unzip -p "dist/$ZIP_NAME" module.prop > "$TEMP_PROP"
+          sr_check_module_prop "$TEMP_PROP"
           SHA_TABLE="$(cat dist/SHA256SUMS)"
 
           cat > release-notes.md <<EOF
@@ -162,6 +181,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.metadata.outputs.tag }}
+          ZIP_NAME: ${{ needs.metadata.outputs.zip_name }}
           IS_PRE: ${{ needs.metadata.outputs.is_prerelease }}
           IS_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
         run: |
@@ -181,8 +201,8 @@ jobs:
           flags=(--title "SwipeReaper ${TAG}" --notes-file release-notes.md
                  "--prerelease=$IS_PRE" "--draft=$IS_DRAFT" --target "$commit" --verify-tag)
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+            gh release upload "$TAG" "dist/$ZIP_NAME" dist/SHA256SUMS --clobber
             gh release edit "$TAG" "${flags[@]}"
           else
-            gh release create "$TAG" dist/* "${flags[@]}"
+            gh release create "$TAG" "dist/$ZIP_NAME" dist/SHA256SUMS "${flags[@]}"
           fi

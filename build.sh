@@ -9,6 +9,13 @@ esac
 ROOT_DIR=$(CDPATH='' cd -- "$_sr_self_dir" && pwd)
 cd "$ROOT_DIR"
 
+# Resolve once; use this exact version for the daemon and staged module metadata.
+# shellcheck source=scripts/version.sh
+. "$ROOT_DIR/scripts/version.sh"
+sr_resolve_build_version "$ROOT_DIR/module/module.prop"
+VERSION=$SR_VERSION
+ZIP_NAME=$SR_ZIP_NAME
+
 find_ndk() {
     for _cand in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}" "${NDK_HOME:-}"; do
         if [ -n "$_cand" ] && [ -d "$_cand/toolchains/llvm/prebuilt" ]; then
@@ -59,11 +66,13 @@ if ! rustup target list --installed 2>/dev/null | grep -qx 'aarch64-linux-androi
 fi
 
 echo "==> Building static arm64-v8a swipereaperd using NDK: $NDK_DIR"
+SWIPEREAPER_BUILD_VERSION="$SR_TAG" \
 CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LINKER" \
 CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$AR_TOOL" \
-RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wno-unused-command-line-argument" \
+RUSTFLAGS="${RUSTFLAGS:-} -D warnings -C target-feature=+crt-static -C link-arg=-Wno-unused-command-line-argument" \
 cargo build \
     --manifest-path "$ROOT_DIR/daemon/Cargo.toml" \
+    --target-dir "$ROOT_DIR/daemon/target" \
     --release \
     --target aarch64-linux-android
 
@@ -75,20 +84,14 @@ echo "==> Binary check: $BIN_INFO"
 case "$BIN_INFO" in
     *"ARM aarch64"*statically*) : ;;
     *)
-        echo "Warning: Binary may not be statically linked ARM64 ELF: $BIN_INFO" >&2
+        echo "Error: Expected a statically linked ARM64 ELF: $BIN_INFO" >&2
+        exit 1
         ;;
 esac
 
 if [ "${BUILD_DAEMON_ONLY:-0}" = "1" ]; then
     exit 0
 fi
-
-VERSION=${RELEASE_VERSION:-$(awk -F= '$1 == "version" { sub(/\r$/, "", $2); print $2; exit }' "$ROOT_DIR/module/module.prop")}
-[ -n "$VERSION" ] || { echo "Error: Failed to read version from module/module.prop" >&2; exit 1; }
-case "$VERSION" in
-    v*) ZIP_NAME="SwipeReaper-$VERSION.zip" ;;
-    *)  ZIP_NAME="SwipeReaper-v$VERSION.zip" ;;
-esac
 
 OUT_DIR="$ROOT_DIR/dist"
 OUT_ZIP="$OUT_DIR/$ZIP_NAME"
@@ -97,13 +100,41 @@ trap 'rm -rf "$STAGE_DIR"' EXIT INT TERM
 
 mkdir -p "$OUT_DIR"
 cp -a "$ROOT_DIR/module/." "$STAGE_DIR/"
+awk -F= -v version="$SR_TAG" -v code="$SR_VERSION_CODE" '
+    { sub(/\r$/, "", $0) }
+    $1 == "version" { print "version=" version; next }
+    $1 == "versionCode" { print "versionCode=" code; next }
+    { print }
+' "$STAGE_DIR/module.prop" > "$STAGE_DIR/module.prop.tmp"
+mv "$STAGE_DIR/module.prop.tmp" "$STAGE_DIR/module.prop"
+sr_check_module_prop "$STAGE_DIR/module.prop"
 mkdir -p "$STAGE_DIR/bin"
 cp "$BIN_PATH" "$STAGE_DIR/bin/swipereaperd"
-for _lic_file in LICENSE LICENSE-ADDITIONAL_TERMS-zh-CN.md LICENSE-ADDITIONAL_TERMS-en.md; do
-    if [ -f "$ROOT_DIR/$_lic_file" ]; then
-        cp "$ROOT_DIR/$_lic_file" "$STAGE_DIR/$_lic_file"
-    fi
+for _lic_file in LICENSE LICENSE-ADDITIONAL_TERMS-zh-CN.md LICENSE-ADDITIONAL_TERMS-en.md ASSETS_LICENSES.md IMPLEMENTATION-GUIDE.zh-en.md; do
+    cp "$ROOT_DIR/$_lic_file" "$STAGE_DIR/$_lic_file"
 done
+
+# Preserve the notices supplied by the exact toolchains used for static linkage.
+mkdir -p "$STAGE_DIR/licenses"
+cp "$HOST_PREBUILT/sysroot/NOTICE" "$STAGE_DIR/licenses/NOTICE-Android-sysroot.txt"
+cp "$NDK_DIR/NOTICE.toolchain" "$STAGE_DIR/licenses/NOTICE-Android-toolchain.txt"
+RUST_SYSROOT=$(rustc --print sysroot)
+RUST_NOTICE="$RUST_SYSROOT/share/doc/rust/COPYRIGHT-library.html"
+if [ ! -f "$RUST_NOTICE" ]; then
+    RUST_NOTICE="$RUST_SYSROOT/share/doc/rust/COPYRIGHT.html"
+fi
+cp "$RUST_NOTICE" "$STAGE_DIR/licenses/COPYRIGHT-Rust.html"
+if [ -d "$RUST_SYSROOT/share/doc/rust/licenses" ]; then
+    cp -R "$RUST_SYSROOT/share/doc/rust/licenses" "$STAGE_DIR/licenses/rust"
+fi
+{
+    printf 'module_version=%s\n' "$VERSION"
+    printf 'module_version_code=%s\n' "$SR_VERSION_CODE"
+    rustc --version
+    if [ -f "$NDK_DIR/source.properties" ]; then
+        awk -F= '/^Pkg.Revision/ { print "ndk_version=" $2 }' "$NDK_DIR/source.properties"
+    fi
+} > "$STAGE_DIR/licenses/build-toolchains.txt"
 
 # Normalize deterministic permissions before zipping
 find "$STAGE_DIR" -type d -exec chmod 0755 {} +

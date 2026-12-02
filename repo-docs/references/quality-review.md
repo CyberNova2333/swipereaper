@@ -10,7 +10,7 @@
 | What is hard or non-trivial? | 不能在收到任务移除事件后直接强停：必须过滤非系统进程伪造的 `EventLog` 事件、排除画中画或内部销毁原因，并在防抖期内取消用户切回前台的应用，同时避免跨进程文件锁竞态和低版本 `dumpsys audio` 缺少包名字段造成的误杀。 |
 | What changes at each phase? | 启动阶段初始化配置与最近任务表；事件阶段过滤并维护 `(user_id, package)` 映射与前台态；调度阶段生成带取消代数的延迟条目；执行阶段产出强停或跳过原因并更新 `history.tsv`、`swipereaper.log` 与 `state.json`。 |
 | Where would I change this behavior? | 事件解析与音频反查在 `daemon/src/events.rs`；保护名单在 `daemon/src/guard.rs`；延迟调度与缓存策略在 `daemon/src/scheduler.rs`；脚本锁与 JSON 桥在 `module/lib/common.sh` 与 `module/control.sh`；前端名单路由在 `module/webroot/app.mjs`。 |
-| Where do assumptions stop? | 若设备端 `logcat` 不支持 `-v threadtime,uid` 而回退到旧格式，或某些未覆盖 OEM ROM 使用全新划卡 `reason`，需依赖真机抓包确认；此外主机侧测试用 Mock 替代了真实 Android Binder 与管理器宿主。 |
+| Where do assumptions stop? | 若设备端 `logcat` 不支持 `-v threadtime,uid`，模块会保持鉴权要求而不接收旧格式，或某些未覆盖 OEM ROM 使用全新划卡 `reason`，需依赖真机抓包确认；此外主机侧测试用 Mock 替代了真实 Android Binder 与管理器宿主。 |
 | What would prove this explanation wrong? | 若在真机上执行 `logcat -b events -v threadtime,uid` 时看到系统 `wm_task_removed` 格式与 `events.rs` 假定字段顺序不符，或 `am force-stop --user` 退出码异常，则可立即证伪对应解析/执行段落。 |
 | What would a careful newcomer ask next? | “为什么 `whitelist` 模式下开启允许强停系统应用后，系统应用要去 `blacklist.txt` 管理而不是留在 `whitelist.txt`？”——已在[Root 生命周期脚本与 WebUI 桥接](../../repo-docs/modules/module-lifecycle-and-webui.md)的对照表中解释清楚。 |
 | How can I verify it? | 本地运行 `RUSTFLAGS="-D warnings" cargo test --manifest-path daemon/Cargo.toml`、`sh tests/shell_test.sh` 与 `node --test tests/webui.test.mjs`；真机侧按 `README.md` 清单执行 `logcat` 与 `dumpsys` 核查。 |

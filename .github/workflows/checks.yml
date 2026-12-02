@@ -9,6 +9,10 @@ on:
       release_version:
         type: string
         required: true
+      release_version_code:
+        type: string
+        required: false
+        default: ''
   workflow_dispatch:
     inputs:
       skip_packaging:
@@ -76,6 +80,8 @@ jobs:
             module/control.sh \
             module/META-INF/com/google/android/update-binary \
             build.sh \
+            scripts/version.sh \
+            tests/build_version_test.sh \
             tests/shell_test.sh
 
       - name: 运行 POSIX Sh / Dash / BusyBox Ash 集成测试
@@ -83,6 +89,12 @@ jobs:
           sh tests/shell_test.sh
           dash tests/shell_test.sh
           busybox sh tests/shell_test.sh
+
+      - name: 校验构建版本与模块元数据契约
+        run: |
+          sh tests/build_version_test.sh
+          dash tests/build_version_test.sh
+          busybox sh tests/build_version_test.sh
 
       - name: 运行 WebUI 单元测试
         run: node --test tests/webui.test.mjs
@@ -135,22 +147,30 @@ jobs:
           test -d "$NDK_PATH"
 
       - name: 构建静态二进制与模块 ZIP 并生成 SHA256SUMS
+        id: package
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk_path }}
           RELEASE_VERSION: ${{ inputs.release_version }}
+          RELEASE_VERSION_CODE: ${{ inputs.release_version_code }}
         run: |
           set -euo pipefail
           chmod +x build.sh
           if [ -z "${RELEASE_VERSION:-}" ]; then
             unset RELEASE_VERSION
           fi
+          . scripts/version.sh
+          sr_resolve_build_version module/module.prop
+          printf 'zip_name=%s\n' "$SR_ZIP_NAME" >> "$GITHUB_OUTPUT"
           ./build.sh
-          ZIP_FILE="$(find dist -maxdepth 1 -type f -name 'SwipeReaper-*.zip' | head -n 1)"
+          ZIP_FILE="dist/$SR_ZIP_NAME"
           test -f "$ZIP_FILE"
+          unzip -tq "$ZIP_FILE"
           unzip -l "$ZIP_FILE"
 
           TMP_BIN_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_BIN_DIR"' EXIT
+          unzip -p "$ZIP_FILE" module.prop > "$TMP_BIN_DIR/module.prop"
+          sr_check_module_prop "$TMP_BIN_DIR/module.prop"
           unzip -p "$ZIP_FILE" bin/swipereaperd > "$TMP_BIN_DIR/swipereaperd"
           BIN_INFO="$(file "$TMP_BIN_DIR/swipereaperd")"
           echo "swipereaperd: $BIN_INFO"
@@ -168,7 +188,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-package-android-arm64
-          path: dist/
+          path: |
+            dist/${{ steps.package.outputs.zip_name }}
+            dist/SHA256SUMS
           overwrite: true
           if-no-files-found: error
           retention-days: 14

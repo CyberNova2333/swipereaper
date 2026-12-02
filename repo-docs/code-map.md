@@ -9,7 +9,7 @@
 | `daemon/` | 静态链接 `arm64-v8a` 原生守护进程 | `daemon/src/main.rs`, `logcat.rs`, `scheduler.rs` | 承载零轮询事件监听、鉴权、防抖与 `am force-stop` 主链路 |
 | `module/` | 跨框架安装、启动、Action 开关与 JSON 控制桥 | `module/lib/common.sh`, `control.sh`, `service.sh` | 负责设备端守护进程托管、配置保留升级及读写锁协同 |
 | `module/webroot/` | Material Design 3 + Monet 响应式 WebUI 控制台 | `module/webroot/api.mjs`, `app.mjs`, `index.html` | 向用户暴露运行状态、应用黑白名单编辑与拦截日志查询 |
-| `tests/` | Shell 集成测试与 WebUI 前端测试套件 | `tests/shell_test.sh`, `tests/webui.test.mjs` | 验证脚本安全性、锁恢复、协议校验及页面交互状态机 |
+| `tests/` | Shell、构建版本与 WebUI 测试套件 | `tests/shell_test.sh`, `tests/build_version_test.sh`, `tests/webui.test.mjs` | 验证脚本安全性、锁恢复、版本一致性、协议校验及页面交互状态机 |
 
 ---
 
@@ -20,10 +20,10 @@
 | 重要代码 | 功能 | 关键符号 | 调用方 / 使用方 |
 | --- | --- | --- | --- |
 | `daemon/src/main.rs` | 启动校验、线程编排与退出收尾 | `main`, `build_snapshot` | 由 `module/service.sh`、`control.sh` 与 `action.sh` 拉起 |
-| `daemon/src/sys.rs` | POSIX FFI、自管道、`inotify`、子进程超时与原子写 | `WakePipe`, `InotifyWatcher`, `run_command_timeout`, `atomic_write`, `O_NOFOLLOW_FLAG` | 被 `main.rs`、`config.rs`、`logger.rs`、`guard.rs`、`scheduler.rs` 调用 |
-| `daemon/src/logcat.rs` | 阻塞读取 `logcat`、重放门控与断线退避重连 | `run_event_loop`, `handle_log_line`, `LogcatController` | 运行在 `main.rs` 主线程，投递任务到 `Scheduler` |
+| `daemon/src/sys.rs` | POSIX FFI、自管道、`inotify`、子进程超时与原子写 | `WakePipe`, `InotifyWatcher`, `run_command_timeout`, `run_command_complete`, `atomic_write`, `O_NOFOLLOW_FLAG` | 被 `main.rs`、`config.rs`、`logger.rs`、`guard.rs`、`scheduler.rs` 调用 |
+| `daemon/src/logcat.rs` | 阻塞读取 `logcat`、重放门控与断线退避重连 | `run_event_loop`, `handle_log_line_checked`, `LogcatController` | 运行在 `main.rs` 主线程，投递任务到 `Scheduler` |
 | `daemon/src/events.rs` | 事件 UID 校验、多 ROM 原因过滤与 `dumpsys` 解析 | `parse_trusted_event_line`, `is_user_task_removal_reason`, `parse_dumpsys_recents`, `is_package_playing_audio_for_user` | 被 `logcat.rs`、`guard.rs` 与 `scheduler.rs` 调用 |
-| `daemon/src/task_map.rs` | 有界（512）`TaskID -> Package` LRU 映射表 | `TaskMap`, `upsert`, `touch_package`, `remove` | 由 `logcat.rs` 读写并汇报数量至 `state.json` |
+| `daemon/src/task_map.rs` | 有界（512）`TaskID -> Package` LRU 映射表 | `TaskMap`, `begin_task`, `bind_activity`, `seed_from_entries`, `remove` | 由 `logcat.rs` 读写并汇报数量至 `state.json` |
 | `daemon/src/guard.rs` | 核心保护名单、隐藏 Magisk 与多用户桌面/IME 分类 | `evaluate_stop_decision`, `GuardState`, `is_hardcoded_core_protected` | 被 `scheduler.rs` 在放行判定前调用 |
 | `daemon/src/scheduler.rs` | 基于 `Condvar` 的防抖延迟调度、批缓存与强停执行 | `Scheduler`, `AndroidExecutor`, `StopCounters` | 独立工作线程执行，`logcat.rs` 投递或取消任务 |
 | `daemon/src/config.rs` | `config.conf`、名单文件解析与指纹热重载 | `ConfigStore`, `parse_config_str`, `parse_package_list_str` | `main.rs` 控制线程与 `scheduler.rs` 共用 |
@@ -73,7 +73,8 @@
 | 重要代码 | 功能 | 关键符号 | 调用方 / 使用方 |
 | --- | --- | --- | --- |
 | `tests/shell_test.sh` | 11 组模块脚本隔离集成测试（含 `dash`/`busybox sh` 兼容） | `assert_contains`, mock `swipereaperd` | 本地开发、CI (`checks.yml`) 与 `make test` |
-| `tests/webui.test.mjs` | 7 组前端白名单、FIFO 队列、分页、主题与模拟 DOM 交互测试 | `createFakeDoc`, `FakeElement` | 本地开发、CI 与 `make test` |
+| `tests/build_version_test.sh` | 8 组共享构建版本契约回归 | `sr_resolve_build_version`, `sr_check_module_prop` | 本地、三种 Shell 的 CI 校验与 `make test` |
+| `tests/webui.test.mjs` | 前端白名单、FIFO/迟到重试、元信息缓存、分页、主题与模拟 DOM 交互测试 | `createFakeDoc`, `FakeElement` | 本地开发、CI 与 `make test` |
 
 ---
 
@@ -81,7 +82,7 @@
 
 以下目录或产物在本责任地图中故意不逐一展开：
 - **`module/webroot/vendor/`**：包含原样随包分发的第三方上游库 `kernelsu@3.3.0`（`kernelsu.mjs`、`LICENSE-kernelsu.txt`、`NOTICE.txt`），遵循 `Apache-2.0` 保持不改动，许可登记见[资产与许可综合清单](../ASSETS_LICENSES.md)。
-- **`build.sh`、`Makefile`、`.github/`**：属于仓库构建、打包与 CI 编排基础设施，验证入口分别为 `./build.sh` 与 `make test`。
+- **`scripts/version.sh`、`build.sh`、`Makefile`、`.github/`**：共享解析 `RELEASE_VERSION` / `RELEASE_VERSION_CODE`，将同一有效版本用于包名、staging `module.prop`、daemon 编译环境和发行记录；保留源码模板。默认保留模板编号，其它稳定版本可自动推导，预发布覆盖须显式编号。CI 校验并仅上传本次 ZIP 与校验文件。验证入口为 `./build.sh`、`tests/build_version_test.sh` 与 `make test`。
 - **`daemon/target/` 与 `dist/`**：编译与打包生成的中间/分发产物，不纳入源码版本控制。
 
 证据状态：除特别标注外，本页基于当前源码已确认。

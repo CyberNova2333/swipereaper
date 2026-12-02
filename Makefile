@@ -11,6 +11,7 @@ daemon:
 test:
 	cargo test --manifest-path daemon/Cargo.toml
 	sh tests/shell_test.sh
+	sh tests/build_version_test.sh
 	node --test tests/webui.test.mjs
 
 lint:
@@ -23,6 +24,8 @@ lint:
 		module/control.sh \
 		module/META-INF/com/google/android/update-binary \
 		build.sh \
+		scripts/version.sh \
+		tests/build_version_test.sh \
 		tests/shell_test.sh
 
 clean:

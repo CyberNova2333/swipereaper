@@ -25,7 +25,10 @@ use scheduler::{make_scheduler_arc, AndroidExecutor, StopCounters};
 use sys::InotifyWatcher;
 use task_map::{TaskMap, DEFAULT_MAX_TASKS};
 
-const VERSION: &str = "v1.0.0";
+const VERSION: &str = match option_env!("SWIPEREAPER_BUILD_VERSION") {
+    Some(version) => version,
+    None => concat!("v", env!("CARGO_PKG_VERSION")),
+};
 const DEFAULT_CONFIG_DIR: &str = "/data/adb/swipereaper";
 const WATCHED_CONFIG_FILES: &[&str] = &["config.conf", "whitelist.txt", "blacklist.txt", "paused"];
 

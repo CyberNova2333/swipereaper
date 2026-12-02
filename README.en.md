@@ -36,10 +36,11 @@ flowchart TD
 2. **Trust Boundaries & Safety Guards**:
    - **System UID Validation**: Verifies sender UID `1000` / `system` from `logcat -v threadtime,uid` on `wm_*` / `am_*` lines and excludes app-emitted `*_on_resume_called`, preventing unprivileged apps from spoofing resumes or triggering unauthorized force-stops.
    - **Hardcoded + Dynamic Protections**: Always skips `android`, `com.android.systemui`, `com.android.phone`, `com.android.settings`, `com.android.providers.*`, `com.google.android.gms`, root/hook managers (Magisk including hidden package discovery via `magisk --sqlite`, KernelSU, KSU WebUI, APatch, MMRL, LSPosed), plus dynamically resolved default Launcher and all enabled IMEs.
-   - **Multi-User & Audio Guards**: Schedules stops keyed by `(user_id, package)`, cancels immediately if the user switches back before expiry, re-checks `dumpsys activity activities` and `SKIP_ACTIVE_AUDIO` (including `u/pid` resolution on Android 10–12 `dumpsys audio` and `media_session` checks with 300ms batch caching during "Clear All").
+   - **Multi-User & Audio Guards**: Schedules stops keyed by `(user_id, package)`, cancels immediately if the user switches back before expiry, re-checks `dumpsys activity activities` and `SKIP_ACTIVE_AUDIO` (including PackageManager UID ownership resolution on Android 10–12 `dumpsys audio` and `media_session` checks with 300ms batch caching during "Clear All").
+   - Stops always specify the Android user, including user 0. Failed or incomplete protection queries skip the action. Current launcher/IME/hidden-manager protection is reconfirmed before allowing a stop, and cancellation, foreground state, and configuration are checked again after slow queries. UID authentication never falls back to an unverified event format.
 3. **Cross-Framework Compatibility & Storage Safety**:
    - Pure POSIX `sh` scripts (`mksh`, BusyBox `ash`, `dash` compatible) with BusyBox auto-detection across Magisk, KernelSU, and APatch.
-   - Shared `$STATE/io.lock` coordination, `O_NOFOLLOW` atomic writes, `512KB` log rotation (`swipereaper.log`), and bounded 200-entry `history.tsv`.
+   - Shared `$STATE/io.lock` coordination, `O_NOFOLLOW` atomic writes, `512KB` log rotation (`swipereaper.log`), and threshold-based compaction of `history.tsv` to the newest 200 entries (the WebUI shows the newest 80).
 
 ---
 
@@ -49,7 +50,7 @@ flowchart TD
 - `module/`: Module payload (`module.prop`, `skip_mount`, `META-INF/.../update-binary`, `customize.sh`, async bounded `service.sh`, `action.sh`, `uninstall.sh`, `control.sh`, `lib/common.sh`, `defaults/*`, and `webroot/`).
 - `tests/`: Rust unit tests (`daemon/src/*.rs`), POSIX shell integration tests (`tests/shell_test.sh`), and Node WebUI tests (`tests/webui.test.mjs`).
 - `.github/workflows/`: Modular `checks.yml`, `release.yml`, and `sync-assets-licenses.yml`.
-- `build.sh` / `Makefile`: Local NDK cross-compilation and flashable ZIP packaging (`dist/SwipeReaper-v1.0.0.zip`).
+- `build.sh` / `Makefile`: Local NDK cross-compilation and flashable ZIP packaging (`dist/SwipeReaper-v1.2.0.zip`).
 
 ---
 
@@ -65,7 +66,7 @@ Bundled Material Design 3 + KernelSU Monet WebUI (`module/webroot/`) works acros
 ```sh
 make test    # Rust unit tests + shell integration tests + WebUI tests
 make lint    # ShellCheck POSIX sh lint
-./build.sh   # Cross-compile static arm64-v8a binary & package dist/SwipeReaper-v1.0.0.zip
+./build.sh   # Cross-compile static arm64-v8a binary & package dist/SwipeReaper-v1.2.0.zip
 ```
 
 ---
@@ -74,11 +75,11 @@ make lint    # ShellCheck POSIX sh lint
 
 1. Inspect `wm_task_removed` / `am_remove_task` format and UID field across ROMs:
    ```sh
-   adb shell su -c "logcat -b events -v threadtime,uid -s wm_task_removed am_remove_task wm_task_created wm_create_activity wm_set_resumed_activity"
+   adb shell su -c "logcat -b events -v threadtime,uid -s wm_task_removed am_remove_task wm_task_created wm_create_task am_create_task wm_create_activity wm_set_resumed_activity"
    ```
 2. Verify `dumpsys` initialization and guard probes:
    ```sh
-   adb shell su -c "dumpsys activity recents | grep -E 'Recent #|Task\{|realActivity=|userId='"
+   adb shell su -c "dumpsys activity recents | grep -E 'Recent #|Task\{|realActivity=|mActivityComponent=|userId='"
    adb shell su -c "cmd package resolve-activity --brief -c android.intent.category.HOME -a android.intent.action.MAIN"
    adb shell su -c "settings get secure default_input_method; settings get secure enabled_input_methods"
    ```
@@ -88,6 +89,12 @@ make lint    # ShellCheck POSIX sh lint
    ```
 
 ---
+
+`RELEASE_VERSION` overrides the default in `module/module.prop` and accepts an optional `v` prefix plus full SemVer. Packaging uses one resolved version for the ZIP name, staged `module.prop`, daemon and toolchain record; source templates, `Cargo.toml` and `Cargo.lock` remain unchanged. Direct Cargo development builds fall back to the Cargo package version.
+
+Use `RELEASE_VERSION=v1.2.3 ./build.sh` for a stable override. `RELEASE_VERSION_CODE` accepts canonical decimal values from 0 to 2147483647. An unchanged version preserves the template code; other stable versions use `major * 10000 + minor * 100 + patch` when minor/patch are below 100 and the result fits. A prerelease override or a version outside these ranges requires an explicit code, for example `RELEASE_VERSION=1.2.4-rc.1+build.7 RELEASE_VERSION_CODE=1204001 ./build.sh`. Continue using increasing explicit codes after adopting a custom numbering series. The Release workflow exposes the same `tag` and `version_code` inputs; prerelease tag pushes require matching version/code in the source template, or a manual dispatch with an explicit code. CI verifies packaged metadata and uploads only the exact ZIP and checksum file for that release.
+
+Packaging checks zero warnings and a static ARM64 ELF, and includes the asset register plus notices from the exact Android and Rust toolchains. Missing required notice files fail the build. WebUI writes use explicit list membership and pause targets so a late successful operation is safe to retry.
 
 ## License
 
