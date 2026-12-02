@@ -17,15 +17,16 @@
 
 ## 核心架构与零轮询设计
 
-```text
-  logcat -b events -v threadtime,uid -T 1 -s <tags>   ──(阻塞读取 + UID 1000 鉴权)──▶ TaskMap (512 上限 LRU)
-                                                                                          │
-  /data/adb/swipereaper/{config.conf,whitelist.txt,blacklist.txt,paused}                  ▼
-       │                                                                       识别 wm_task_removed
-       └──(inotify + pipe2 + poll(-1) 零轮询热重载)──▶ ConfigStore ──▶ Condvar 防抖延迟队列 (DELAY_MS)
-                                                                                          │
-                                                                                          ▼
-                                                               前台复核 + 保护护栏 + 音频豁免 ──▶ am force-stop
+```mermaid
+flowchart TD
+  Logcat["logcat -b events -v threadtime,uid -T 1 -s tags"] -->|"阻塞读取 + UID 1000 鉴权"| TaskMap["TaskMap (512 上限 LRU)"]
+  TaskMap --> RemoveEv["识别 wm_task_removed 用户划卡"]
+  ConfigDir["/data/adb/swipereaper/{config.conf, whitelist.txt, blacklist.txt, paused}"] -->|"inotify + pipe2 + poll(-1) 零轮询热重载"| ConfigStore["ConfigStore"]
+  RemoveEv --> Queue["Condvar 防抖延迟队列 (DELAY_MS)"]
+  ConfigStore --> Queue
+  Queue --> Guard["前台复核 + 保护护栏 + 音频豁免"]
+  Guard -->|"通过校验"| Stop["am force-stop"]
+  Guard -->|"切回前台 / 受保护 / 音频播放"| Skip["跳过并写入 history.tsv"]
 ```
 
 1. **零轮询事件驱动**：

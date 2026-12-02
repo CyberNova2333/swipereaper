@@ -17,6 +17,18 @@ A lightweight, zero-polling Android root module (**Magisk / KernelSU / APatch**,
 
 ## Architecture & Zero-Polling Design
 
+```mermaid
+flowchart TD
+  Logcat["logcat -b events -v threadtime,uid -T 1 -s tags"] -->|"Blocking read + UID 1000 auth"| TaskMap["TaskMap (512-entry LRU)"]
+  TaskMap --> RemoveEv["Detect user wm_task_removed"]
+  ConfigDir["/data/adb/swipereaper/{config.conf, whitelist.txt, blacklist.txt, paused}"] -->|"inotify + pipe2 + poll(-1) hot reload"| ConfigStore["ConfigStore"]
+  RemoveEv --> Queue["Condvar debounce queue (DELAY_MS)"]
+  ConfigStore --> Queue
+  Queue --> Guard["Foreground check + Safety guards + Audio check"]
+  Guard -->|"Allowed"| Stop["am force-stop"]
+  Guard -->|"Resumed / Protected / Playing audio"| Skip["Skip and log to history.tsv"]
+```
+
 1. **Blocking Event Stream (Zero Polling)**:
    - Reads `/system/bin/logcat -b events -v threadtime,uid -T 1 -s ...` with source-side tag filtering and `stderr` discarded (`Stdio::null()`); automatically reconnects with exponential backoff (`1s -> 2s -> 4s -> 8s -> 15s -> 30s`) on `logd` restarts and re-seeds `TaskMap` via `dumpsys activity recents`.
    - Watches `/data/adb/swipereaper/` with `inotify_init1` + self-pipe `poll(-1)` for instant zero-CPU hot reload of `config.conf`, `whitelist.txt`, `blacklist.txt`, and `paused`.
