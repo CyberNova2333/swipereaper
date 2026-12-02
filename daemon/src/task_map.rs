@@ -1,6 +1,6 @@
 //! Bounded in-memory TaskID -> Package mapping with O(1) amortized LRU eviction.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::events::RecentTaskEntry;
 
@@ -13,6 +13,7 @@ pub struct TaskEntry {
     pub component: String,
     pub user_id: i32,
     last_seen_seq: u64,
+    removal_requested: bool,
 }
 
 pub struct TaskMap {
@@ -20,6 +21,8 @@ pub struct TaskMap {
     seq: u64,
     entries: HashMap<i32, TaskEntry>,
     lru_queue: VecDeque<(i32, u64)>,
+    removal_requests: HashSet<i32>,
+    removal_order: VecDeque<i32>,
 }
 
 impl TaskMap {
@@ -29,6 +32,8 @@ impl TaskMap {
             seq: 0,
             entries: HashMap::new(),
             lru_queue: VecDeque::new(),
+            removal_requests: HashSet::new(),
+            removal_order: VecDeque::new(),
         }
     }
 
@@ -56,7 +61,9 @@ impl TaskMap {
     pub fn upsert(&mut self, task_id: i32, package: String, component: String, user_id: i32) {
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
+        let removal_requested = self.removal_requests.contains(&task_id);
         if let Some(existing) = self.entries.get_mut(&task_id) {
+            existing.removal_requested |= removal_requested;
             if !package.is_empty() {
                 existing.package = package;
             }
@@ -81,6 +88,7 @@ impl TaskMap {
                 component,
                 user_id,
                 last_seen_seq: seq,
+                removal_requested,
             },
         );
         self.record_lru(task_id, seq);
@@ -88,7 +96,41 @@ impl TaskMap {
 
     pub fn begin_task(&mut self, task_id: i32, user_id: i32) {
         self.remove(task_id);
+        self.removal_requests.remove(&task_id);
+        // Remove the old queue slot too: it must not evict a reused ID's new claim.
+        self.removal_order.retain(|&seen| seen != task_id);
         self.upsert(task_id, String::new(), String::new(), user_id);
+    }
+
+    pub fn removal_requested(&self, task_id: i32) -> bool {
+        self.entries.get(&task_id).is_some_and(|entry| entry.removal_requested)
+            || self.removal_requests.contains(&task_id)
+    }
+
+    /// Consume one removal request per observed task lifecycle. Active entries
+    /// retain their flag even after the separate bounded tombstones rotate.
+    pub fn mark_removal_requested(&mut self, task_id: i32) -> bool {
+        let already_requested = self.removal_requested(task_id);
+        if let Some(entry) = self.entries.get_mut(&task_id) {
+            entry.removal_requested = true;
+        }
+        if already_requested {
+            return false;
+        }
+        self.remember_removal(task_id);
+        true
+    }
+
+    fn remember_removal(&mut self, task_id: i32) {
+        if !self.removal_requests.insert(task_id) {
+            self.removal_order.retain(|&seen| seen != task_id);
+        }
+        self.removal_order.push_back(task_id);
+        while self.removal_order.len() > self.capacity {
+            if let Some(oldest) = self.removal_order.pop_front() {
+                self.removal_requests.remove(&oldest);
+            }
+        }
     }
 
     /// Bind only a newly observed task's first activity. Later activities may be
@@ -131,16 +173,35 @@ impl TaskMap {
     }
 
     pub fn remove(&mut self, task_id: i32) -> Option<TaskEntry> {
-        self.entries.remove(&task_id)
+        let entry = self.entries.remove(&task_id);
+        if entry.as_ref().is_some_and(|entry| entry.removal_requested) {
+            self.remember_removal(task_id);
+        }
+        entry
     }
 
     pub fn seed_from_entries(&mut self, entries: Vec<RecentTaskEntry>) {
-        // A complete snapshot replaces stale entries. dumpsys emits newest first,
-        // so insert in reverse order to retain the newest tasks at the capacity limit.
-        self.entries.clear();
+        // Snapshot refresh is not a new lifecycle. Capture both sources before
+        // removals/evictions can rotate the bounded tombstones.
+        let consumed: HashSet<i32> = self.removal_requests.iter().copied()
+            .chain(self.entries.iter().filter(|(_, entry)| entry.removal_requested).map(|(&id, _)| id))
+            .collect();
+        let previous = std::mem::take(&mut self.entries);
+        for (task_id, entry) in previous {
+            if entry.removal_requested {
+                self.remember_removal(task_id);
+            }
+        }
+        // dumpsys emits newest first; reverse insertion retains the newest tasks.
         self.lru_queue.clear();
         for item in entries.into_iter().rev() {
-            self.upsert(item.task_id, item.package, item.component, item.user_id);
+            let task_id = item.task_id;
+            self.upsert(task_id, item.package, item.component, item.user_id);
+            if consumed.contains(&task_id) {
+                if let Some(entry) = self.entries.get_mut(&task_id) {
+                    entry.removal_requested = true;
+                }
+            }
         }
     }
 
@@ -152,7 +213,7 @@ impl TaskMap {
                 .map(|e| e.last_seen_seq == qseq)
                 .unwrap_or(false)
             {
-                self.entries.remove(&tid);
+                self.remove(tid);
                 return;
             }
         }
@@ -161,7 +222,7 @@ impl TaskMap {
             .iter()
             .min_by_key(|(_, entry)| entry.last_seen_seq)
         {
-            self.entries.remove(&oldest_id);
+            self.remove(oldest_id);
         }
     }
 }
@@ -221,6 +282,90 @@ mod regression_tests {
         assert!(map.get(200).is_none(), "an activity alone does not establish a missing task owner");
         map.begin_task(143, -1);
         assert_eq!(map.get(143).unwrap().user_id, -1);
+    }
+
+    #[test]
+    fn active_removal_marker_survives_tombstone_rotation_refresh_and_eviction() {
+        let mut map = TaskMap::new(32);
+        map.begin_task(142, 10);
+        map.bind_activity(142, "com.example.owner".into(), "com.example.owner/.Main".into(), 10);
+        assert!(map.mark_removal_requested(142));
+        for task in 1000..1034 {
+            map.begin_task(task, 10);
+            map.bind_activity(task, "com.example.other".into(), "com.example.other/.Main".into(), 10);
+            map.mark_removal_requested(task);
+            map.touch(142, 10);
+        }
+        assert!(map.get(142).is_some());
+        assert!(!map.removal_requests.contains(&142), "exercise eviction of the global tombstone");
+        assert!(map.removal_requested(142), "active entry retains its own consumed state");
+        assert!(!map.mark_removal_requested(142));
+
+        map.seed_from_entries(vec![RecentTaskEntry {
+            task_id: 142, user_id: 10, package: "com.example.owner".into(), component: "com.example.owner/.Main".into(),
+        }]);
+        for task in 2000..2034 {
+            map.mark_removal_requested(task);
+        }
+        assert!(!map.removal_requests.contains(&142));
+        assert!(map.removal_requested(142), "snapshot preserves the active flag independently");
+
+        map.remove(142);
+        assert!(map.removal_requests.contains(&142), "actual removal restores a tombstone");
+        map.upsert(142, "com.example.owner".into(), "com.example.owner/.Main".into(), 10);
+        for task in 3000..3034 {
+            map.mark_removal_requested(task);
+        }
+        assert!(!map.removal_requests.contains(&142));
+        assert!(map.removal_requested(142), "upsert copies a tombstone into the active entry");
+        for task in 4000..4032 {
+            map.upsert(task, "com.example.other".into(), "com.example.other/.Main".into(), 10);
+        }
+        assert!(map.get(142).is_none(), "exercise LRU eviction of the consumed active entry");
+        assert!(map.removal_requests.contains(&142), "LRU removal restores a tombstone");
+
+        map.seed_from_entries(vec![RecentTaskEntry {
+            task_id: 142, user_id: 10, package: "com.example.owner".into(), component: "com.example.owner/.Main".into(),
+        }]);
+        for task in 5000..5034 {
+            map.mark_removal_requested(task);
+        }
+        assert!(!map.removal_requests.contains(&142));
+        assert!(map.removal_requested(142), "snapshot copies a tombstone into the active entry");
+        map.begin_task(142, 10);
+        assert!(!map.removal_requested(142), "only observed recreation resets the lifecycle");
+        assert!(map.removal_requests.len() <= 32);
+        assert!(map.removal_order.len() <= 32);
+        assert!(map.entries.len() <= 32);
+    }
+
+    #[test]
+    fn removal_request_survives_removal_and_snapshot_until_task_recreation() {
+        let mut map = TaskMap::new(32);
+        map.begin_task(142, 10);
+        map.bind_activity(142, "com.example.owner".into(), "com.example.owner/.Main".into(), 10);
+        assert!(map.mark_removal_requested(142));
+        assert!(!map.mark_removal_requested(142));
+        map.remove(142);
+        assert!(map.removal_requested(142));
+        map.seed_from_entries(vec![RecentTaskEntry {
+            task_id: 142, user_id: 10, package: "com.example.owner".into(), component: "com.example.owner/.Main".into(),
+        }]);
+        assert!(map.removal_requested(142));
+
+        for task in 200..216 {
+            assert!(map.mark_removal_requested(task));
+        }
+        map.begin_task(142, 10);
+        assert!(!map.removal_requested(142));
+        assert!(map.mark_removal_requested(142));
+        for task in 216..232 {
+            assert!(map.mark_removal_requested(task));
+        }
+        assert!(map.removal_requested(142), "old queue slot must not evict the new lifecycle");
+        assert!(!map.removal_requested(200));
+        assert_eq!(map.removal_requests.len(), 32);
+        assert_eq!(map.removal_order.len(), 32);
     }
 
     #[test]

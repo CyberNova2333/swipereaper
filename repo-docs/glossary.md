@@ -4,7 +4,11 @@
 
 | 术语 | 项目里的意思 | 延伸阅读 |
 | --- | --- | --- |
-| 白名单模式 (`MODE=whitelist`) | 默认动作是“放行名单内应用，强停其余所有非受保护第三方应用”；若同时开启允许强停系统应用，则仅额外强停写入黑名单中的非核心系统应用 | [Root 生命周期脚本与 WebUI 桥接](modules/module-lifecycle-and-webui.md) |
+| 划卡 | 在最近任务中移除某应用的卡片；Home、切换应用和仅打开最近任务均不属于划卡。实现依赖可辨识的系统移除原因 | [事件流鉴权、防抖与保护机制](modules/event-stream-and-guard.md) |
+| 强行停止 (`force-stop`) | 对明确 Android 用户执行包级系统强停，采用设置页同级接口；不等同于只杀进程。设置按钮状态需要真机验收 | [事件流鉴权、防抖与保护机制](modules/event-stream-and-guard.md) |
+| `remove-task` | 系统任务移除接口的明确原因；在正式 finish 字段或已核实的任务移除包装中精确识别，不做模糊关键词搜索 | [事件流鉴权、防抖与保护机制](modules/event-stream-and-guard.md) |
+| `removeTask` | AOSP 通用任务清理的默认原因，不能单独证明最近任务卡片移除，因此不授权强停 | [事件流鉴权、防抖与保护机制](modules/event-stream-and-guard.md) |
+| 白名单模式 (`MODE=whitelist`) | 识别划卡后的默认动作是“放行名单内应用，强停其余所有非受保护第三方应用”；若同时开启允许强停系统应用，则仅额外强停写入黑名单中的非核心系统应用 | [Root 生命周期脚本与 WebUI 桥接](modules/module-lifecycle-and-webui.md) |
 | 黑名单模式 (`MODE=blacklist`) | 默认动作是“仅强停明确写入黑名单的应用”，其余第三方与系统应用在划卡后均不受影响 | [事件流鉴权、防抖与保护机制](modules/event-stream-and-guard.md) |
 | 控制桥接脚本 (`control.sh`) | Root 模块的命令行控制桥接后端（`module/control.sh`），同时服务于 `action.sh` 与 WebUI，负责状态查询、暂停/恢复切换、名单/配置原子读写与历史查询 | [Root 生命周期脚本与 WebUI 桥接](modules/module-lifecycle-and-webui.md) |
 | WebUI 控制逻辑 (`app.mjs`) | 独立浏览器端模块（`module/webroot/app.mjs`），负责 Monet 极性探测、三页签状态管理、分页与差异渲染，并通过 `api.mjs` 调用控制桥接脚本 | [Root 生命周期脚本与 WebUI 桥接](modules/module-lifecycle-and-webui.md) |

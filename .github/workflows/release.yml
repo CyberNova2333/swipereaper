@@ -141,7 +141,7 @@ jobs:
           cat > release-notes.md <<EOF
           ## SwipeReaper ${TAG}
 
-          轻量级事件驱动 Android Root 划卡即停模块：监听 \`events\` 日志缓冲区的 \`wm_task_removed\` 事件，在用户主动划掉最近任务卡片后经过可配置防抖延迟执行 \`am force-stop\`，兼容 **Magisk**、**KernelSU** 与 **APatch**（\`arm64-v8a\`）。
+          轻量级事件驱动 Android Root 划卡即停模块：从经过系统 UID 鉴权的 \`events\` 日志识别最近任务卡片移除请求，经可配置防抖和保护校验后，对指定 Android 用户执行包级 \`am force-stop\`。Home、切换应用和普通活动关闭不触发强停。兼容 **Magisk**、**KernelSU** 与 **APatch**（\`arm64-v8a\`），具体 ROM 事件支持边界见仓库说明。
 
           ### 发行产物
 

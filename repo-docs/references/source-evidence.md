@@ -9,12 +9,13 @@
 | Pass 1 | 梳理端到端主链路 | 读取 `daemon/src/{main,logcat,events,task_map,guard,scheduler,config,logger,sys}.rs` 与 `module/{service,action,uninstall,control,customize}.sh`、`module/lib/common.sh`、`module/webroot/{api.mjs,app.mjs,index.html,style.css}` | 建立了从 `logcat -b events` 到 `TaskMap`、防抖调度及 WebUI 白名单控制的初始行为模型。 |
 | Pass 2 | 交叉质疑、安全边界与全目录盘点 | 复核三轮 Swarm 安全与冲突修复（`O_NOFOLLOW_FLAG` ARM64 常量修正、`threadtime,uid` 鉴权、`replay_gate_active`、`io.lock`/`.ctl.lock`、450 包优化、`MODE=whitelist + ALLOW_SYSTEM_APPS` UI 路由）、`tests/shell_test.sh`、`tests/webui.test.mjs`、`build.sh`、`ASSETS_LICENSES.md` 与 `meta.json` | 补齐了恶意 UID 伪造拦截、Android 10–12 音频 `u/pid` 兼容、`update-binary` `install_module` 调用、跨端文件锁竞争及全部第一方源码覆盖/排除边界。 |
 | Pass 3 | 2026-12-02 独立循环审查与反例验证 | 三个 Agent 交换审查事件/保护、Shell 生命周期、WebUI；主审复核 scheduler/sys/config/logger 与构建。新增多用户、跨应用任务、正式字段边界、晚到取消、查询失败/截断、锁竞争、配置初始化竞争、幂等重试与进程组超时回归 | 原基线的“测试通过”未覆盖这些组合；修复后的机制与边界以当前正文和新增回归为准。 |
+| Pass 4 | 2026-12-03 对齐用户的划卡与强行停止定义 | 沿 AOSP Launcher3、任务管理服务、活动退出日志到最终强停接口核对；补齐明确请求、生命周期去重及同用户原任务取消。独立副本复现容量轮换、跨应用页面恢复和缺失身份字段边界，修后原样复验 | 普通前后台切换不调度；真实请求可在最终删除丢原因时继续识别。Rust 57/57 与零告警检查通过，独立定点复验无剩余确认问题；真实 stopped 状态及 ROM 识别仍须真机验收。 |
 
 ## 覆盖范围与反证检查
 
 - **已覆盖路径**：`daemon/`、`module/`（第一方脚本与 `webroot/{index.html,style.css,api.mjs,app.mjs}`）、`tests/`、`scripts/version.sh`、`build.sh`、`Makefile`、`.github/` 与根目录元数据/许可文件。
 - **未深入追踪或排除路径**：`module/webroot/vendor/kernelsu.mjs` 为原样保留的第三方上游文件（`Apache-2.0`），仅核对导入接口未改写逻辑；Android 真机运行时行为（`logcat` / `dumpsys` / `am`）在未连接真机环境下通过单元测试替身（Mock）与 NDK `_Static_assert` 覆盖。
-- **关键反证检查（Falsifying Check）**：若在旧版或定制 ROM 上 `logcat` 拒绝 `-v threadtime,uid` 且未输出 UID 列，[daemon/src/logcat.rs](../../daemon/src/logcat.rs) 将保持 UID 鉴权要求并退避重连，不执行缺少发送方身份的事件；若某 ROM 的 `wm_task_removed` 使用未收录的全新 `reason` 字段，需以真机 `adb shell logcat -b events -v threadtime,uid` 输出为准更新 `ACCEPT` 规则。
+- **关键反证检查（Falsifying Check）**：若在旧版或定制 ROM 上 `logcat` 拒绝 `-v threadtime,uid` 且未输出 UID 列，[daemon/src/logcat.rs](../../daemon/src/logcat.rs) 保持 UID 鉴权要求并退避重连。若没有明确活动移除请求、最终也仅有无原因旧事件、通用 `removeTask` 或未知 `reason`，不调度强停；新增兼容必须核实该系统的完整调用路径，并对照 Home、应用切换、内部清理与实际卡片移除样本，不能只凭字符串名称放宽规则。
 - **读者下一步可能追问**：若想知道 `swipe` 事件如何在代码里层层穿过各模块，可查看[一次真实划卡的端到端运行跟踪](../../repo-docs/walkthroughs/one-real-run.md)；若想查找具体更改位置，可查阅[第一方代码责任地图](../code-map.md)。
 
 ## Claim Ledger
@@ -30,3 +31,5 @@
 | WebUI 支持 `MODE=whitelist` + `ALLOW_SYSTEM_APPS=true` 下黑名单管理与 FIFO 队列 | `module/webroot/app.mjs` (`resolveAppRowState`, `reconcileAppsWithStatus`)、`module/webroot/api.mjs` (`createApiClient`)、`tests/webui.test.mjs` （含迟到成功与永不返回的桥接用例） | 已确认 | 前端交互以 `FakeElement` 验证，延迟表单约束另以本机 headless Edge 核验；未代替 Android 宿主验收 | `code-map.md`, `modules/module-lifecycle-and-webui.md` |
 | 六项策略编辑使用页面草稿，统一应用携带基线版本；状态刷新、失败和迟到响应不覆盖未应用编辑 | `module/webroot/app.mjs` (`applyConfigDraft`, `acceptStatus`)、`module/webroot/api.mjs` (`validateConfigSnapshot`)、`tests/webui.test.mjs` | 已确认 | Node 20 组回归及本机 headless Edge 的隔离桥接验证：多项编辑零写入、一次应用、失败重试、刷新取消/失败均已核对；草稿不跨页面关闭持久化，未代替 Android 宿主验收 | `README.md`, `code-map.md`, `modules/module-lifecycle-and-webui.md` |
 | 批量策略保存使用一次配置锁、原子替换和 HUP；来源解析与 Rust 保持一致，旧读写入口共享坏文本校验 | `module/control.sh` (`apply-config`)、`module/lib/common.sh` (`sr_read_config_source`, `sr_read_config_snapshot`, `sr_write_config_snapshot`)、`tests/shell_test.sh` | 已确认 | 三种 Shell 全套及 ShellCheck 通过；独立复验特殊空白、UTF-8 边界、损坏文本和部分读取失败，并与真实 `config.rs` / ARM64 QEMU 解析对照；HUP 发送不等于守护进程已确认重载 | `code-map.md`, `modules/module-lifecycle-and-webui.md` |
+| Home、切应用和普通活动关闭不安排强停；明确活动移除请求与精确任务删除共享生命周期去重及保护调度 | `daemon/src/events.rs`、`daemon/src/logcat.rs`、`daemon/src/task_map.rs` 的事件链回归及 owning guide 中的 AOSP 来源 | 已确认 | 最终 TaskRemoved 丢原因时由更早明确请求保持识别；日志不能证明物理手势，未识别 ROM 仍需样本验收 | `README.md`, `walkthroughs/one-real-run.md`, `modules/event-stream-and-guard.md` |
+| 最终动作是指定用户的包级 `am force-stop`，失败不降级为进程 kill | `daemon/src/scheduler.rs` (`force_stop_for_user`, `force_stop_always_uses_one_explicit_user_and_never_broadens_on_failure`) 与 owning guide 中 Shell/AMS/Settings 来源 | 已确认 | 命令成功返回尚未后置确认 stopped 标志；设置页按钮是否变灰未进行真机验收 | `README.md`, `walkthroughs/one-real-run.md`, `modules/event-stream-and-guard.md` |

@@ -21,9 +21,9 @@
 | --- | --- | --- | --- |
 | `daemon/src/main.rs` | 启动校验、线程编排与退出收尾 | `main`, `build_snapshot` | 由 `module/service.sh`、`control.sh` 与 `action.sh` 拉起 |
 | `daemon/src/sys.rs` | POSIX FFI、自管道、`inotify`、子进程超时与原子写 | `WakePipe`, `InotifyWatcher`, `run_command_timeout`, `run_command_complete`, `atomic_write`, `O_NOFOLLOW_FLAG` | 被 `main.rs`、`config.rs`、`logger.rs`、`guard.rs`、`scheduler.rs` 调用 |
-| `daemon/src/logcat.rs` | 阻塞读取 `logcat`、重放门控与断线退避重连 | `run_event_loop`, `handle_log_line_checked`, `LogcatController` | 运行在 `main.rs` 主线程，投递任务到 `Scheduler` |
-| `daemon/src/events.rs` | 事件 UID 校验、多 ROM 原因过滤与 `dumpsys` 解析 | `parse_trusted_event_line`, `is_user_task_removal_reason`, `parse_dumpsys_recents`, `is_package_playing_audio_for_user` | 被 `logcat.rs`、`guard.rs` 与 `scheduler.rs` 调用 |
-| `daemon/src/task_map.rs` | 有界（512）`TaskID -> Package` LRU 映射表 | `TaskMap`, `begin_task`, `bind_activity`, `seed_from_entries`, `remove` | 由 `logcat.rs` 读写并汇报数量至 `state.json` |
+| `daemon/src/logcat.rs` | 阻塞读取 `logcat`、重放门控、明确移除请求归属校验与断线退避重连 | `run_event_loop`, `handle_log_line_checked`, `LogcatController` | 运行在 `main.rs` 主线程，将每个任务生命周期的首次明确请求投递到 `Scheduler` |
+| `daemon/src/events.rs` | 事件 UID 校验、已核实移除原因的精确匹配与 `dumpsys` 解析 | `parse_trusted_event_line`, `is_user_task_removal_reason`, `parse_dumpsys_recents`, `is_package_playing_audio_for_user` | 被 `logcat.rs`、`guard.rs` 与 `scheduler.rs` 调用；无法辨识的原因保守跳过 |
+| `daemon/src/task_map.rs` | 有界（512）`TaskID -> Package` LRU 映射及任务生命周期移除去重 | `TaskMap`, `begin_task`, `bind_activity`, `seed_from_entries`, `remove` | 原任务包归属不被跨应用活动覆盖；消费记录阻止后续活动退出/任务删除重新排队，映射数量汇报至 `state.json` |
 | `daemon/src/guard.rs` | 核心保护名单、隐藏 Magisk 与多用户桌面/IME 分类 | `evaluate_stop_decision`, `GuardState`, `is_hardcoded_core_protected` | 被 `scheduler.rs` 在放行判定前调用 |
 | `daemon/src/scheduler.rs` | 基于 `Condvar` 的防抖延迟调度、批缓存与强停执行 | `Scheduler`, `AndroidExecutor`, `StopCounters` | 独立工作线程执行，`logcat.rs` 投递或取消任务 |
 | `daemon/src/config.rs` | `config.conf`、名单文件解析与指纹热重载 | `ConfigStore`, `parse_config_str`, `parse_package_list_str` | `main.rs` 控制线程与 `scheduler.rs` 共用 |

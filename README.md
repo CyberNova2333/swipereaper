@@ -11,7 +11,9 @@
   <strong>简体中文</strong> | <a href="README.en.md">English</a> · <a href="repo-docs/README.md">架构导读 (repo-docs)</a> · <a href="#真机调试清单adb-shell">真机调试清单</a> · <a href="#开源协议-license">开源协议</a>
 </p>
 
-面向 **Magisk / KernelSU / APatch** 的轻量级“划卡即停” Android Root 模块（`arm64-v8a` 静态链接原生守护进程）：当用户在最近任务（Recents）中划掉某个应用卡片时，自动经防抖、多用户前台确认、音频播放豁免与硬编码核心保护校验后执行 `am force-stop`，彻底清理后台残留进程，同时以纯事件阻塞架构保持极低的内存与电量开销。
+面向 **Magisk / KernelSU / APatch** 的轻量级“划卡即停” Android Root 模块（`arm64-v8a` 静态链接原生守护进程）：当用户在最近任务（Recents）中划掉某个应用卡片时，自动经防抖、多用户前台确认、音频播放豁免与硬编码核心保护校验后执行指定用户的 `am force-stop`，进行 Android 包级强行停止，同时以纯事件阻塞架构保持极低的内存与电量开销。
+
+“划卡”指移除最近任务卡片；按 Home、切换应用和打开多任务界面不触发强停。“停”使用与设置页“强行停止”相同的系统接口级别。识别依赖系统提供可辨识的任务移除原因；无原因旧事件、内部任务清理和未核实的 ROM 原因会跳过，兼容与真机验收边界见[事件指南](repo-docs/modules/event-stream-and-guard.md)。
 
 ---
 
@@ -20,7 +22,7 @@
 ```mermaid
 flowchart TD
   Logcat["logcat -b events -v threadtime,uid -T 1 -s tags"] -->|"阻塞读取 + UID 1000 鉴权"| TaskMap["TaskMap (512 上限 LRU)"]
-  TaskMap --> RemoveEv["识别 wm_task_removed 用户划卡"]
+  TaskMap --> RemoveEv["识别明确的卡片移除请求"]
   ConfigDir["/data/adb/swipereaper/{config.conf, whitelist.txt, blacklist.txt, paused}"] -->|"inotify + pipe2 + poll(-1) 零轮询热重载"| ConfigStore["ConfigStore"]
   RemoveEv --> Queue["Condvar 防抖延迟队列 (DELAY_MS)"]
   ConfigStore --> Queue
@@ -35,7 +37,7 @@ flowchart TD
 2. **安全鉴权与多维防误杀护栏**：
    - **系统 UID 鉴权**：解析 `threadtime,uid` 中的发送方 UID，仅信任 `1000` / `system` 发出的 `wm_*` / `am_*` 事件，忽略应用进程可自行发送的 `*_on_resume_called`，防止本地应用伪造恢复或撤卡事件绕过/误杀。
    - **硬编码 + 动态核心保护**：始终跳过 `android`、`com.android.systemui`、`com.android.phone`、`com.android.settings`、`com.android.providers.*`、`com.google.android.gms`、Magisk（含通过 `magisk --sqlite` 发现的隐藏包名）/ KernelSU / KSU WebUI / APatch / MMRL / LSPosed，以及动态识别的当前默认桌面（Launcher）和全部启用输入法（IME）。缓存策略允许强停时重新核验目标用户的动态保护；必需查询失败或输出不完整时跳过。
-   - **多用户与音频二次确认**：待强停任务按 `(user_id, package)` 隔离调度；防抖及探测期间切回应用会取消，查询后还会复核最新配置；所有强停显式限定 Android 用户。到期后复核 `dumpsys activity activities` 与 `SKIP_ACTIVE_AUDIO`（同时兼容 Android 10–12 `dumpsys audio` `u/pid` 的 PackageManager 身份映射与 `media_session` 结构化播放态），300ms 短时批缓存减少“一键全部清除”时的重复 Binder 查询。
+   - **多用户与音频二次确认**：待强停任务按 `(user_id, package)` 隔离调度；防抖及探测期间切回应用会取消，查询后还会复核最新配置；所有强停显式限定 Android 用户。到期后复核 `dumpsys activity activities` 与 `SKIP_ACTIVE_AUDIO`（同时兼容 Android 10–12 `dumpsys audio` `u/pid` 的 PackageManager 身份映射与 `media_session` 结构化播放态），300ms 短时批缓存减少连续划卡时的重复 Binder 查询。
 3. **跨框架兼容性与存储保护**：
    - 安装脚本、异步有界 `service.sh`、`action.sh`、`uninstall.sh` 与 `control.sh` 均采用纯 POSIX `sh`（兼容 `mksh`、BusyBox `ash` 与 `dash`），自动探测 Magisk / KernelSU / APatch BusyBox。
    - 通过共享 `$STATE/io.lock` 与 `swipereaper.log` `512KB` 自动原子截断（保留最近 `128KB`）防止磁盘写满或清空竞态；`state.json` 与 `history.tsv` 实时记录运行状态与最近强停/跳过台账。
@@ -53,7 +55,7 @@ swipereaper/
 │       ├── sys.rs                  # ABI 安全 POSIX FFI、自管道、inotify、O_NOFOLLOW 原子写与超时命令执行
 │       ├── config.rs               # config.conf / whitelist.txt / blacklist.txt 解析与热重载
 │       ├── logger.rs               # 512KB 轮转日志、history.tsv 追加与压缩、state.json 导出
-│       ├── events.rs               # UID 校验、多 ROM wm_task_removed 与 dumpsys 解析
+│       ├── events.rs               # UID 校验、明确卡片移除请求与 dumpsys 解析
 │       ├── task_map.rs             # 有界（512）O(1) LRU TaskID -> 包名映射表
 │       ├── guard.rs                # 核心保护、隐藏 Magisk 与多用户桌面/IME/第三方分类
 │       ├── scheduler.rs            # Condvar 防抖队列、300ms 批缓存与 am force-stop 执行器
@@ -140,14 +142,11 @@ RELEASE_VERSION=1.2.4-rc.1+build.7 RELEASE_VERSION_CODE=1204001 ./build.sh
 
 > 说明：以下检查命令用于在已获取 Root 权限的真机上核对不同 ROM 的 `events` 日志与 `dumpsys` 输出；本地构建环境未连接真机时仅完成宿主单测、Shell/WebUI 测试与 NDK 交叉编译。
 
-1. **验证不同 ROM 的 `wm_task_removed` 与 UID 字段格式**（AOSP / HyperOS / ColorOS / OneUI）：
+1. **验证不同 ROM 的卡片移除请求与 UID 字段格式**（AOSP / HyperOS / ColorOS / OneUI）：
    ```sh
-   adb shell su -c "logcat -b events -v threadtime,uid -s wm_task_removed am_remove_task wm_task_created wm_create_task am_create_task wm_create_activity wm_set_resumed_activity"
+   adb shell su -c "logcat -b events -v threadtime,uid -s wm_finish_activity am_finish_activity wm_destroy_activity wm_task_removed am_remove_task wm_task_created wm_create_task am_create_task wm_create_activity wm_set_resumed_activity"
    ```
-   划掉卡片后确认每行发送方 UID 为 `1000`/`system`，并观察末尾 `reason` 字段：
-   - **AOSP Android 14–16**：`wm_task_removed: [142,98765432,0,removeTask]`
-   - **AOSP Android 10–13**：`wm_task_removed: [142,removeTask]` 或 `am_remove_task: [142,1]`
-   - **HyperOS / ColorOS / OxygenOS / OneUI**：常见 `removeTask: remove-task`、`removeTask:by-recents`、`cleanRecentTask`、`clearAllTasks`、`swiped` 等。若遇特定 OEM 新增划卡 reason，可在 `config.conf` 开启 `LOG_LEVEL=debug` 后观察 `Ignoring non-swipe task removal` 日志反馈至 Issue。
+   划掉卡片后确认发送方 UID 为 `1000`/`system`，保留完整事件序列和 `reason`。已核实的明确请求包括 `wm_finish_activity` / `am_finish_activity` 的 `remove-task`、`wm_destroy_activity` 的 `finish-imm:remove-task`；精确 `wm_task_removed` 路径作为补充。无原因 `am_remove_task`、通用 `removeTask`、画中画/栈移动和自动容量裁剪不能单独授权强停，支持规则与 AOSP 来源见[事件指南](repo-docs/modules/event-stream-and-guard.md)。定制 ROM 若被跳过，可开启 `LOG_LEVEL=debug`，记录分别执行 Home、切换应用和移除卡片时的事件，再反馈完整样本；单条含有“swipe”等字样的日志不足以扩展允许规则。
 
 2. **验证 Recents 初始化与安全护栏探测输出**：
    ```sh
@@ -165,6 +164,8 @@ RELEASE_VERSION=1.2.4-rc.1+build.7 RELEASE_VERSION_CODE=1204001 ./build.sh
    adb shell su -c "cat /data/adb/swipereaper/state.json"
    adb shell su -c "tail -n 40 /data/adb/swipereaper/swipereaper.log"
    ```
+
+4. **验证用户操作与包级强行停止**：选择符合当前策略、未播放音频且不属于保护范围的第三方测试应用。先分别按 Home、切换到另一个应用、打开最近任务但保留卡片，确认不安排强停；再划掉该卡片并等待防抖。在未重新启动目标应用的情况下，核对对应 Android 用户的 `dumpsys package` 中 `stopped=true`，并进入设置的应用信息页检查“强行停止”按钮状态。日志中的命令成功记录不能替代这一步真机验收。
 
 ---
 

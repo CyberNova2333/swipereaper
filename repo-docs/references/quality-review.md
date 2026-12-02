@@ -6,12 +6,12 @@
 
 | Reader question | Answer from the guide |
 | --- | --- |
-| What real path is followed? | 用户在最近任务中划掉应用卡片后，经开机预热的 `TaskMap` 映射、`logcat` UID 鉴权、`wm_task_removed` 原因过滤、`Condvar` 防抖等待、二次前台与音频检查，最终调用 `am force-stop` 并记入 `history.tsv`。 |
+| What real path is followed? | 用户在最近任务中划掉应用卡片后，从可信 finish/destroy 中识别明确移除请求，精确 TaskRemoved 原因作为补充；经原任务归属校验、生命周期去重、`Condvar` 防抖与前台/策略/音频保护后，调用指定用户的包级 `am force-stop`，并尝试记录命令结果。 |
 | What is hard or non-trivial? | 不能在收到任务移除事件后直接强停：必须过滤非系统进程伪造的 `EventLog` 事件、排除画中画或内部销毁原因，并在防抖期内取消用户切回前台的应用，同时避免跨进程文件锁竞态和低版本 `dumpsys audio` 缺少包名字段造成的误杀。 |
 | What changes at each phase? | 启动阶段初始化配置与最近任务表；事件阶段过滤并维护 `(user_id, package)` 映射与前台态；调度阶段生成带取消代数的延迟条目；执行阶段产出强停或跳过原因并更新 `history.tsv`、`swipereaper.log` 与 `state.json`。 |
 | Where would I change this behavior? | 事件解析与音频反查在 `daemon/src/events.rs`；保护名单在 `daemon/src/guard.rs`；延迟调度与缓存策略在 `daemon/src/scheduler.rs`；脚本锁与 JSON 桥在 `module/lib/common.sh` 与 `module/control.sh`；前端名单路由在 `module/webroot/app.mjs`。 |
 | Where do assumptions stop? | 若设备端 `logcat` 不支持 `-v threadtime,uid`，模块会保持鉴权要求而不接收旧格式，或某些未覆盖 OEM ROM 使用全新划卡 `reason`，需依赖真机抓包确认；此外主机侧测试用 Mock 替代了真实 Android Binder 与管理器宿主。 |
-| What would prove this explanation wrong? | 若在真机上执行 `logcat -b events -v threadtime,uid` 时看到系统 `wm_task_removed` 格式与 `events.rs` 假定字段顺序不符，或 `am force-stop --user` 退出码异常，则可立即证伪对应解析/执行段落。 |
+| What would prove this explanation wrong? | 对照实际 Home、切应用和划卡序列，若正式 finish/destroy 移除原因或 TaskRemoved 包装与解析约定不符，则不能沿用该 ROM 的识别结论；命令成功后还应在目标用户下核对 stopped 状态和设置按钮，退出码本身不能替代真机结果。 |
 | What would a careful newcomer ask next? | “为什么 `whitelist` 模式下开启允许强停系统应用后，系统应用要去 `blacklist.txt` 管理而不是留在 `whitelist.txt`？”——已在[Root 生命周期脚本与 WebUI 桥接](../../repo-docs/modules/module-lifecycle-and-webui.md)的对照表中解释清楚。 |
 | How can I verify it? | 本地运行 `RUSTFLAGS="-D warnings" cargo test --manifest-path daemon/Cargo.toml`、`sh tests/shell_test.sh` 与 `node --test tests/webui.test.mjs`；真机侧按 `README.md` 清单执行 `logcat` 与 `dumpsys` 核查。 |
 

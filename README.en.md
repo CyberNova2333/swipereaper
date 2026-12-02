@@ -13,6 +13,8 @@
 
 A lightweight, zero-polling Android root module (**Magisk / KernelSU / APatch**, `arm64-v8a` statically linked Rust daemon) that automatically runs `am force-stop` when you swipe an app card away from Recents—after configurable debouncing, multi-user foreground re-verification, audio playback checks, and hardcoded system-critical exemptions.
 
+“Swipe” means removing the app's Recents card. Home, switching apps, and opening Recents do not trigger a stop. The action is a package-level force-stop for the explicit Android user, using the same system API level as Settings → Force stop. Detection requires an identifiable removal reason; reasonless legacy events, internal task cleanup, and unverified ROM variants are skipped. See the [event guide](repo-docs/modules/event-stream-and-guard.md) for compatibility and device-validation limits.
+
 ---
 
 ## Architecture & Zero-Polling Design
@@ -20,7 +22,7 @@ A lightweight, zero-polling Android root module (**Magisk / KernelSU / APatch**,
 ```mermaid
 flowchart TD
   Logcat["logcat -b events -v threadtime,uid -T 1 -s tags"] -->|"Blocking read + UID 1000 auth"| TaskMap["TaskMap (512-entry LRU)"]
-  TaskMap --> RemoveEv["Detect user wm_task_removed"]
+  TaskMap --> RemoveEv["Identify explicit card-removal request"]
   ConfigDir["/data/adb/swipereaper/{config.conf, whitelist.txt, blacklist.txt, paused}"] -->|"inotify + pipe2 + poll(-1) hot reload"| ConfigStore["ConfigStore"]
   RemoveEv --> Queue["Condvar debounce queue (DELAY_MS)"]
   ConfigStore --> Queue
@@ -36,7 +38,7 @@ flowchart TD
 2. **Trust Boundaries & Safety Guards**:
    - **System UID Validation**: Verifies sender UID `1000` / `system` from `logcat -v threadtime,uid` on `wm_*` / `am_*` lines and excludes app-emitted `*_on_resume_called`, preventing unprivileged apps from spoofing resumes or triggering unauthorized force-stops.
    - **Hardcoded + Dynamic Protections**: Always skips `android`, `com.android.systemui`, `com.android.phone`, `com.android.settings`, `com.android.providers.*`, `com.google.android.gms`, root/hook managers (Magisk including hidden package discovery via `magisk --sqlite`, KernelSU, KSU WebUI, APatch, MMRL, LSPosed), plus dynamically resolved default Launcher and all enabled IMEs.
-   - **Multi-User & Audio Guards**: Schedules stops keyed by `(user_id, package)`, cancels immediately if the user switches back before expiry, re-checks `dumpsys activity activities` and `SKIP_ACTIVE_AUDIO` (including PackageManager UID ownership resolution on Android 10–12 `dumpsys audio` and `media_session` checks with 300ms batch caching during "Clear All").
+   - **Multi-User & Audio Guards**: Schedules stops keyed by `(user_id, package)`, cancels immediately if the user switches back before expiry, re-checks `dumpsys activity activities` and `SKIP_ACTIVE_AUDIO` (including PackageManager UID ownership resolution on Android 10–12 `dumpsys audio` and `media_session` checks with 300ms batch caching during consecutive swipes).
    - Stops always specify the Android user, including user 0. Failed or incomplete protection queries skip the action. Current launcher/IME/hidden-manager protection is reconfirmed before allowing a stop, and cancellation, foreground state, and configuration are checked again after slow queries. UID authentication never falls back to an unverified event format.
 3. **Cross-Framework Compatibility & Storage Safety**:
    - Pure POSIX `sh` scripts (`mksh`, BusyBox `ash`, `dash` compatible) with BusyBox auto-detection across Magisk, KernelSU, and APatch.
@@ -75,10 +77,11 @@ make lint    # ShellCheck POSIX sh lint
 
 ## Device Debugging Checklist (`adb shell`)
 
-1. Inspect `wm_task_removed` / `am_remove_task` format and UID field across ROMs:
+1. Inspect card-removal request events and the sender UID across ROMs:
    ```sh
-   adb shell su -c "logcat -b events -v threadtime,uid -s wm_task_removed am_remove_task wm_task_created wm_create_task am_create_task wm_create_activity wm_set_resumed_activity"
+   adb shell su -c "logcat -b events -v threadtime,uid -s wm_finish_activity am_finish_activity wm_destroy_activity wm_task_removed am_remove_task wm_task_created wm_create_task am_create_task wm_create_activity wm_set_resumed_activity"
    ```
+   Preserve the complete event sequence and reason. Verified request signals are `remove-task` in `wm_finish_activity` / `am_finish_activity`, and `finish-imm:remove-task` in `wm_destroy_activity`; precise `wm_task_removed` reasons provide a complementary path. Reasonless `am_remove_task`, generic `removeTask`, internal cleanup, and automatic Recents trimming cannot authorize a stop by themselves. Collect separate Home, app-switch, and card-removal samples before proposing support for an unknown ROM format. The event guide links the AOSP source evidence.
 2. Verify `dumpsys` initialization and guard probes:
    ```sh
    adb shell su -c "dumpsys activity recents | grep -E 'Recent #|Task\{|realActivity=|mActivityComponent=|userId='"
@@ -89,6 +92,7 @@ make lint    # ShellCheck POSIX sh lint
    ```sh
    adb shell su -c "cat /data/adb/swipereaper/state.json && tail -n 40 /data/adb/swipereaper/swipereaper.log"
    ```
+4. On a device, use an eligible third-party test app with no active audio. Home, app switching, and opening Recents while retaining its card must not schedule a stop. Remove the card, wait for the debounce, and before relaunching the target app check `stopped=true` for the correct user in `dumpsys package`, plus the Force stop button in App info. Host tests and a successful command return do not establish this device result.
 
 ---
 

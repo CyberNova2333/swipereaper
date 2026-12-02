@@ -28,6 +28,11 @@ pub enum AndroidEvent {
         component: String,
         user_id: i32,
     },
+    TaskRemovalRequested {
+        task_id: i32,
+        user_id: i32,
+        reason: String,
+    },
     TaskRemoved {
         task_id: i32,
         user_id: Option<i32>,
@@ -91,6 +96,9 @@ fn is_watched_tag(tag: &str) -> bool {
             | "wm_resume_activity"
             | "wm_set_resumed_activity"
             | "am_resume_activity"
+            | "wm_finish_activity"
+            | "am_finish_activity"
+            | "wm_destroy_activity"
             | "wm_task_removed"
             | "am_remove_task"
     )
@@ -310,11 +318,15 @@ pub fn parse_event_line_with_meta(line: &str) -> Option<(AndroidEvent, ParsedEve
                 .and_then(|s| s.parse::<i32>().ok())
                 .filter(|&u| (0..100_000).contains(&u))
                 .unwrap_or(-1);
-            let task_id = if comp_idx >= 2 {
-                args[comp_idx - 1]
+            // Only the verified four-field resume layout identifies a task.
+            // A shortened record's preceding token must not be mistaken for it.
+            let task_id = if matches!(tag, "wm_resume_activity" | "am_resume_activity")
+                && args.len() == 4 && comp_idx == 3
+            {
+                args[2]
                     .parse::<i32>()
                     .ok()
-                    .filter(|&id| id > 0 && id < 1_000_000)
+                    .filter(|&id| id >= 0)
             } else {
                 None
             };
@@ -325,13 +337,46 @@ pub fn parse_event_line_with_meta(line: &str) -> Option<(AndroidEvent, ParsedEve
                 user_id,
             })
         }
+        "wm_finish_activity" | "am_finish_activity" | "wm_destroy_activity" => {
+            // AOSP: [userId, token, taskId, componentName, reason]. Only these
+            // exact reasons identify the Recents remove-task request before
+            // later activity/task destruction loses the original reason.
+            if args.len() != 5 {
+                return None;
+            }
+            let expected_reason = if tag == "wm_destroy_activity" {
+                "finish-imm:remove-task"
+            } else {
+                "remove-task"
+            };
+            if args[4] != expected_reason {
+                return None;
+            }
+            let user_id = args[0].parse::<i32>().ok()
+                .filter(|&user| (0..100_000).contains(&user))?;
+            let _token = args[1].parse::<i32>().ok()?;
+            let task_id = args[2].parse::<i32>().ok().filter(|&task| task >= 0)?;
+            let (package, activity) = args[3].split_once('/')?;
+            if !is_valid_package_name(package)
+                || activity.trim_start_matches('.').is_empty()
+                || !activity.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '$'))
+            {
+                return None;
+            }
+            // The component validates the event structure, never the task owner.
+            Some(AndroidEvent::TaskRemovalRequested {
+                task_id,
+                user_id,
+                reason: expected_reason.to_string(),
+            })
+        }
         "wm_task_removed" => {
             let task_id = args.first()?.parse::<i32>().ok()?;
             let reason_start = args
                 .iter()
                 .enumerate()
                 .skip(1)
-                .find(|(_, a)| !a.is_empty() && !a.bytes().all(|b| b.is_ascii_digit()))
+                .find(|(_, a)| !a.is_empty() && a.parse::<i32>().is_err())
                 .map(|(idx, _)| idx);
 
             // AOSP uses [taskId, rootTaskId, displayId, reason]. A display is not
@@ -359,7 +404,7 @@ pub fn parse_event_line_with_meta(line: &str) -> Option<(AndroidEvent, ParsedEve
                 .iter()
                 .enumerate()
                 .skip(1)
-                .find(|(_, a)| !a.is_empty() && !a.bytes().all(|b| b.is_ascii_digit()))
+                .find(|(_, a)| !a.is_empty() && a.parse::<i32>().is_err())
                 .map(|(idx, _)| idx);
             let (reason, has_reason) = if let Some(idx) = reason_start {
                 (args[idx..].join(","), true)
@@ -394,65 +439,33 @@ pub fn parse_trusted_event_line(line: &str) -> Option<(AndroidEvent, ParsedEvent
     }
 }
 
-/// Identifies whether a task removal reason corresponds to user-initiated Recents swipe/clear.
-pub fn is_user_task_removal_reason(reason: &str, has_reason: bool, is_legacy: bool) -> bool {
+/// Accepts only the verified AOSP Recents removal reason and its diagnostic wrappers.
+/// A system event identifies a removal path, not the physical gesture that caused it.
+pub fn is_user_task_removal_reason(reason: &str, has_reason: bool, _is_legacy: bool) -> bool {
     if !has_reason {
-        // Legacy am_remove_task logs [taskId, stackId] without a string reason.
-        return is_legacy;
-    }
-
-    const REJECT: &[&str] = &[
-        "removechild",
-        "reparent",
-        "destroyactivity",
-        "finishactivity",
-        "removefromparent",
-        "pip",
-        "appdied",
-        "destroydisplay",
-        "taskfragment",
-    ];
-    const ACCEPT: &[&str] = &[
-        "removetask",
-        "recenttask",
-        "clearrecents",
-        "clearalltasks",
-        "cleanrecent",
-        "removerecent",
-        "swiped",
-        "swipe",
-        "dismiss",
-        "killtask",
-    ];
-
-    // Only reason atoms can grant permission. Task/Activity metadata appended
-    // after the reason can contain application-selected names and is not intent.
-    let mut atoms = Vec::new();
-    for part in reason.split(':') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        let atom_len = part.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_').count();
-        let atom: String = part[..atom_len].chars().filter(|c| *c != '-' && *c != '_').map(|c| c.to_ascii_lowercase()).collect();
-        if !atom.is_empty() {
-            atoms.push(atom);
-        }
-        if atom_len != part.len() {
-            break;
-        }
-    }
-    if atoms.iter().any(|atom| atom == "removetask") {
-        return true;
-    }
-    let accepted = |atom: &str| ACCEPT.contains(&atom) || matches!(atom, "cleanrecenttask" | "removerecenttask" | "recenttasks");
-    if atoms.first().map(|atom| accepted(atom)).unwrap_or(false) {
-        return true;
-    }
-    if atoms.iter().any(|atom| REJECT.contains(&atom.as_str())) {
+        // Legacy am_remove_task also covers moving tasks between stacks. Without
+        // a reason it cannot distinguish a Recents removal from lifecycle work.
         return false;
     }
-    atoms.iter().any(|atom| accepted(atom))
+
+    let reason = reason.trim();
+    if reason == "remove-task" {
+        return true;
+    }
+
+    // Older Task.removeChild writes one wrapper around the original reason.
+    // Match that complete prefix; never search subsequent metadata for permission.
+    if let Some(details) = reason.strip_prefix("removeChild:remove-task last r=") {
+        return !details.is_empty();
+    }
+
+    // Newer Task.removeChild appends this diagnostic suffix to the original
+    // reason. split_event_payload removes the space after a comma when joining.
+    reason.strip_prefix("remove-task,")
+        .and_then(|suffix| suffix.strip_prefix(" last child = ")
+            .or_else(|| suffix.strip_prefix("last child = ")))
+        .map(|details| !details.is_empty())
+        .unwrap_or(false)
 }
 
 /// Parses only top-level Task.dump identity fields. Intent and description
@@ -829,6 +842,52 @@ mod tests {
     }
 
     #[test]
+    fn removal_requests_require_exact_aosp_fields_and_reason() {
+        for (tag, reason) in [
+            ("wm_finish_activity", "remove-task"),
+            ("am_finish_activity", "remove-task"),
+            ("wm_destroy_activity", "finish-imm:remove-task"),
+        ] {
+            let line = format!("12-02 18:30:01.123 1000 1234 5678 I {tag}: [10,-2147483648,142,com.example.viewer/.Document,{reason}]");
+            assert_eq!(parse_trusted_event_line(&line).map(|(event, _)| event),
+                Some(AndroidEvent::TaskRemovalRequested {
+                    task_id: 142,
+                    user_id: 10,
+                    reason: reason.into(),
+                }));
+        }
+        for event in [
+            "wm_finish_activity: [10,1122,142,com.example/.Main,app-request]",
+            "am_finish_activity: [10,1122,142,com.example/.Main,finishActivity]",
+            "wm_destroy_activity: [10,1122,142,com.example/.Main,remove-task]",
+            "wm_destroy_activity: [10,1122,142,com.example/.Main,finish-imm:finish-imm:remove-task]",
+            "wm_finish_activity: [10,1122,142,com.example/.Main,remove-task:other]",
+            "wm_finish_activity: [10,1122,142,com.example/.Main,remove-task,extra]",
+            "wm_finish_activity: [10,1122,142,com.example/.Main]",
+            "wm_finish_activity: [-1,1122,142,com.example/.Main,remove-task]",
+            "wm_finish_activity: [10,2147483648,142,com.example/.Main,remove-task]",
+            "wm_finish_activity: [10,1122,-1,com.example/.Main,remove-task]",
+            "wm_finish_activity: [10,1122,142,com.example,remove-task]",
+            "wm_finish_activity: [10,1122,142,com.example/,remove-task]",
+            "wm_finish_activity: [10,1122,142,com.example/.Main/Other,remove-task]",
+        ] {
+            assert!(parse_trusted_event_line(&format!("12-02 18:30:01.123 1000 1234 5678 I {event}")).is_none(), "{event}");
+        }
+        let spoof = "12-02 18:30:01.123 10200 1234 5678 I wm_finish_activity: [10,1122,142,com.example/.Main,remove-task]";
+        assert!(parse_trusted_event_line(spoof).is_none());
+
+        let detached = "12-02 18:30:01.123 1000 1234 5678 I wm_task_removed: [142,-1,-1,remove-task]";
+        assert_eq!(parse_trusted_event_line(detached).map(|(event, _)| event),
+            Some(AndroidEvent::TaskRemoved {
+                task_id: 142,
+                user_id: None,
+                reason: "remove-task".into(),
+                has_reason: true,
+                is_legacy: false,
+            }));
+    }
+
+    #[test]
     fn trusted_event_parser_rejects_untrusted_uid_and_on_resume_called() {
         let spoofed = "12-02 18:30:01.123 10234  5555  5556 I wm_task_removed: [142,98765432,0,removeTask]";
         assert!(parse_trusted_event_line(spoofed).is_none());
@@ -883,29 +942,63 @@ mod tests {
                 user_id: 0,
             })
         );
+
+        let shortened = "12-02 18:30:00.020 1000 1234 5678 I wm_resume_activity: [10,142,com.example.viewer/.Document]";
+        assert_eq!(parse_trusted_event_line(shortened).map(|(event, _)| event),
+            Some(AndroidEvent::ActivityResumed {
+                task_id: None,
+                package: "com.example.viewer".into(),
+                component: "com.example.viewer/.Document".into(),
+                user_id: 10,
+            }));
     }
 
     #[test]
-    fn removal_reason_accepts_oem_variants_and_rejects_internal_reasons() {
-        assert!(is_user_task_removal_reason("removeTask", true, false));
-        assert!(is_user_task_removal_reason("remove-task", true, false));
-        assert!(is_user_task_removal_reason("removeTask:by-recents", true, false));
-        assert!(is_user_task_removal_reason("swipe:finishActivity", true, false));
-        assert!(is_user_task_removal_reason("dismiss:pip", true, false));
-        assert!(is_user_task_removal_reason("clearAllTasks", true, false));
-        assert!(is_user_task_removal_reason("cleanRecentTask", true, false));
-        assert!(is_user_task_removal_reason("", false, true));
-
-        assert!(!is_user_task_removal_reason("removeChild", true, false));
-        assert!(!is_user_task_removal_reason("reparent", true, false));
-        assert!(!is_user_task_removal_reason("destroyActivity", true, false));
-        assert!(!is_user_task_removal_reason("pip-dismiss-internal", true, false));
-        assert!(!is_user_task_removal_reason("pip:dismiss", true, false));
+    fn removal_reason_only_accepts_verified_recents_path() {
+        for reason in [
+            "remove-task",
+            "removeChild:remove-task last r=ActivityRecord{123 u0 com.example/.Main} in t=Task{abc #142}",
+            "remove-task, last child = ActivityRecord{123 u0 com.example/.Main} in Task{abc #142}",
+            "remove-task,last child = ActivityRecord{123 u0 com.example/.Main} in Task{abc #142}",
+        ] {
+            assert!(is_user_task_removal_reason(reason, true, false), "{reason}");
+        }
+        for reason in [
+            "",
+            "removeTask",
+            "removeTask:by-recents",
+            "remove-task:by-recents",
+            "remove-task:pip",
+            "remove-task,caller=ui",
+            "removeChild:remove-task",
+            "removeChild:remove-task last r=",
+            "remove-task, last child = ",
+            "removeChild:removeTask last r=ActivityRecord{123 u0 com.example/.Main}",
+            "removeChild:removeChild:remove-task last r=ActivityRecord{123 u0 com.example/.Main}",
+            "reParentTask:remove-task",
+            "pip:remove-task",
+            "removeChild:pip:remove-task last r=ActivityRecord{123 u0 com.example/.Main}",
+            "swipe:finishActivity",
+            "dismiss:pip",
+            "killTask",
+            "clearAllTasks",
+            "cleanRecentTask",
+            "clear-recents",
+            "recent-task-trimmed",
+            "removeChild",
+            "reparent",
+            "destroyActivity",
+            "pip-dismiss-internal",
+            "pip:dismiss",
+            "removeChild:finishActivity last r=ActivityRecord{123 u0 com.example.removetask/.Main}",
+            "removeChild:finishActivity last r=ActivityRecord{123 u0 com.example/.removeTask}",
+            "removeChild:reason com.example:remove-task",
+        ] {
+            assert!(!is_user_task_removal_reason(reason, true, false), "{reason}");
+        }
+        assert!(!is_user_task_removal_reason("", false, true));
         assert!(!is_user_task_removal_reason("", false, false));
-        assert!(!is_user_task_removal_reason("removeChild:finishActivity last r=ActivityRecord{123 u0 com.example.removetask/.Main}", true, false));
-        assert!(!is_user_task_removal_reason("removeChild:finishActivity last r=ActivityRecord{123 u0 com.example/.removeTask}", true, false));
-        assert!(!is_user_task_removal_reason("removeChild:reason com.example:removeTask", true, false));
-        assert!(is_user_task_removal_reason("removeChild:remove-task last r=ActivityRecord{123 u0 com.example/.Main}", true, false));
+        assert!(!is_user_task_removal_reason("remove-task", false, true));
     }
 
     #[test]

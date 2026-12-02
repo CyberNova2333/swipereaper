@@ -39,6 +39,9 @@ const LOGCAT_WATCHED_TAGS: &[&str] = &[
     "wm_resume_activity",
     "wm_set_resumed_activity",
     "am_resume_activity",
+    "wm_finish_activity",
+    "am_finish_activity",
+    "wm_destroy_activity",
 ];
 
 pub struct LogcatController {
@@ -353,7 +356,7 @@ fn handle_log_line_inner(
         return;
     }
 
-    match ev {
+    let (entry_pkg, task_id, resolved_user, reason_label) = match ev {
         AndroidEvent::TaskCreated {
             task_id,
             package,
@@ -364,6 +367,7 @@ fn handle_log_line_inner(
             if let Some(pkg) = package {
                 map.bind_activity(task_id, pkg.clone(), pkg, user_id);
             }
+            return;
         }
         AndroidEvent::ActivityBound {
             task_id,
@@ -374,6 +378,7 @@ fn handle_log_line_inner(
             scheduler.cancel_package_user(user_id, &package);
             let mut map = task_map.lock().unwrap_or_else(|e| e.into_inner());
             map.bind_activity(task_id, package, component, user_id);
+            return;
         }
         AndroidEvent::TaskToFront { task_id, user_id } => {
             let entry_opt = {
@@ -388,6 +393,7 @@ fn handle_log_line_inner(
                     on_state_changed();
                 }
             }
+            return;
         }
         AndroidEvent::ActivityResumed {
             task_id,
@@ -397,17 +403,48 @@ fn handle_log_line_inner(
         } => {
             scheduler.cancel_package_user(user_id, &package);
             let fg_changed = counters.set_active_fg_user(user_id, &package);
-            {
+            let owner_to_cancel = {
                 let mut map = task_map.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(tid) = task_id {
+                    let owner = map.get(tid)
+                        .filter(|entry| user_id >= 0 && entry.user_id == user_id
+                            && !entry.package.is_empty() && entry.package != package)
+                        .map(|entry| (entry.user_id, entry.package.clone()));
                     map.bind_activity(tid, package, component, user_id);
+                    owner
                 } else {
                     map.touch_package(&package, user_id);
+                    None
                 }
+            };
+            // Resuming an embedded/cross-app activity also resumes its known
+            // task. Cancel the original owner for this same Android user.
+            if let Some((owner_user, owner_pkg)) = owner_to_cancel {
+                scheduler.cancel_package_user(owner_user, &owner_pkg);
             }
             if fg_changed {
                 on_state_changed();
             }
+            return;
+        }
+        AndroidEvent::TaskRemovalRequested { task_id, user_id, reason } => {
+            let entry = {
+                let mut map = task_map.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(entry) = map.get(task_id)
+                    .filter(|entry| !entry.package.is_empty() && entry.user_id == user_id)
+                    .cloned()
+                else {
+                    logger.debug(&format!("Ignoring removal request task #{task_id}: no matching owner for user {user_id}"));
+                    return;
+                };
+                if !map.mark_removal_requested(task_id) {
+                    return;
+                }
+                // Keep the original owner until TaskRemoved: a later TaskToFront
+                // must still cancel it even if another app supplied the activity.
+                entry
+            };
+            (entry.package, task_id, entry.user_id, reason)
         }
         AndroidEvent::TaskRemoved {
             task_id,
@@ -426,7 +463,13 @@ fn handle_log_line_inner(
             }
             let entry_opt = {
                 let mut map = task_map.lock().unwrap_or_else(|e| e.into_inner());
-                map.remove(task_id).map(|e| (e.package, e.user_id))
+                let entry = map.remove(task_id);
+                if map.removal_requested(task_id) {
+                    // Never rebuild a consumed owner from Recents after a late
+                    // TaskRemoved, including when a resume cancelled its work.
+                    return;
+                }
+                entry.map(|e| (e.package, e.user_id))
             }
             .filter(|(pkg, user)| !pkg.is_empty() && *user >= 0)
             .or_else(|| {
@@ -440,32 +483,42 @@ fn handle_log_line_inner(
                 ));
                 return;
             };
-            let cfg = config_store.snapshot();
-            if cfg.paused {
-                logger.debug(&format!(
-                    "Paused; ignoring swipe removal for {} (task #{task_id})",
-                    entry_pkg
-                ));
+            if user_id.is_some_and(|user| user != entry_user) {
                 return;
             }
-            let resolved_user = user_id.unwrap_or(entry_user);
-            let delay = Duration::from_millis(cfg.config.delay_ms);
-            let reason_label = if reason.is_empty() {
-                "am_remove_task".to_string()
-            } else {
-                reason
-            };
-            counters
-                .last_event_at
-                .store(sys::unix_epoch_secs(), std::sync::atomic::Ordering::Release);
-            logger.debug(&format!(
-                "Scheduled force-stop for {} (task #{}, user {}, delay={}ms, reason={})",
-                entry_pkg, task_id, resolved_user, cfg.config.delay_ms, reason_label
-            ));
-            scheduler.schedule(entry_pkg, task_id, resolved_user, reason_label, delay);
-            on_state_changed();
+            {
+                let mut map = task_map.lock().unwrap_or_else(|e| e.into_inner());
+                if !map.mark_removal_requested(task_id) {
+                    return;
+                }
+                // The fallback may have refreshed a snapshot containing this
+                // task; its actual removal still consumes that mapping.
+                map.remove(task_id);
+            }
+            (entry_pkg, task_id, entry_user, reason)
         }
+    };
+
+    // Consume the lifecycle request even while paused. Resuming the module must
+    // not turn the tail of that old finish/destroy/remove chain into new work.
+    let cfg = config_store.snapshot();
+    if cfg.paused {
+        logger.debug(&format!(
+            "Paused; ignoring removal request for {} (task #{task_id})",
+            entry_pkg
+        ));
+        return;
     }
+    let delay = Duration::from_millis(cfg.config.delay_ms);
+    counters
+        .last_event_at
+        .store(sys::unix_epoch_secs(), std::sync::atomic::Ordering::Release);
+    logger.debug(&format!(
+        "Scheduled force-stop for {} (task #{}, user {}, delay={}ms, reason={})",
+        entry_pkg, task_id, resolved_user, cfg.config.delay_ms, reason_label
+    ));
+    scheduler.schedule(entry_pkg, task_id, resolved_user, reason_label, delay);
+    on_state_changed();
 }
 
 #[cfg(test)]
@@ -519,7 +572,7 @@ mod tests {
         }
 
         // Replayed -T 1 line must NOT remove task #142 from TaskMap.
-        let replay = "12-02 18:20:00.000  1000  1234  5678 I wm_task_removed: [142,99,0,removeTask]";
+        let replay = "12-02 18:20:00.000  1000  1234  5678 I wm_task_removed: [142,99,0,remove-task]";
         handle_log_line_checked(
             replay,
             &mut gate,
@@ -534,7 +587,7 @@ mod tests {
         assert!(task_map.lock().unwrap().get(142).is_some());
 
         // Spoofed app UID (10234) must NOT cancel, schedule, or disarm replay gate.
-        let spoof = "12-02 18:30:01.000 10234  2222  2223 I wm_task_removed: [142,99,0,removeTask]";
+        let spoof = "12-02 18:30:01.000 10234  2222  2223 I wm_task_removed: [142,99,0,remove-task]";
         handle_log_line_checked(
             spoof,
             &mut gate,
@@ -550,7 +603,7 @@ mod tests {
         assert!(gate);
 
         // Live event at/after attach_wall disarms replay gate and schedules force-stop.
-        let live = "12-02 18:30:01.000  1000  1234  5678 I wm_task_removed: [142,99,0,removeTask]";
+        let live = "12-02 18:30:01.000  1000  1234  5678 I wm_task_removed: [142,99,0,remove-task]";
         handle_log_line_checked(
             live,
             &mut gate,
@@ -570,6 +623,9 @@ mod tests {
         assert!(args.contains(&"-s"));
         assert!(args.contains(&"wm_task_removed"));
         assert!(args.contains(&"wm_resume_activity"));
+        assert!(args.contains(&"wm_finish_activity"));
+        assert!(args.contains(&"am_finish_activity"));
+        assert!(args.contains(&"wm_destroy_activity"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -580,6 +636,138 @@ mod regression_tests {
     use super::*;
     use crate::config::LogLevel;
     use std::fs;
+
+    #[test]
+    fn trusted_removal_requests_keep_owner_and_do_not_revive_cancelled_work() {
+        for (tag, reason) in [
+            ("wm_finish_activity", "remove-task"),
+            ("am_finish_activity", "remove-task"),
+            ("wm_destroy_activity", "finish-imm:remove-task"),
+        ] {
+            let dir = std::env::temp_dir().join(format!("sr_logcat_request_{}_{}", sys::current_pid(), tag));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let cfg = ConfigStore::load_from_dir(&dir);
+            let map = Arc::new(Mutex::new(TaskMap::new(32)));
+            let scheduler = Scheduler::new();
+            let counters = StopCounters::new();
+            let logger = Logger::new(&dir, LogLevel::Debug);
+            let mut gate = false;
+            let mut feed = |uid: i32, event: &str| {
+                handle_log_line_checked(&format!("12-02 21:01:00.000 {uid} 100 101 I {event}"),
+                    &mut gate, None, &map, &cfg, &scheduler, &counters, &logger, &|| {});
+            };
+            let request = format!("{tag}: [10,-123,2000142,com.example.viewer/.Document,{reason}]");
+            feed(1000, "wm_create_task: [10,2000142,2000142,0]");
+            feed(1000, "wm_create_activity: [10,1122,2000142,com.example.owner/.Main]");
+            feed(1000, "wm_create_activity: [10,2233,2000142,com.example.viewer/.Document]");
+            for event in [
+                "wm_pause_activity: [10,1122,com.example.owner/.Main,userLeaving=true]",
+                "wm_resume_activity: [10,3344,1,com.android.launcher3/.Launcher]",
+                "wm_finish_activity: [10,1122,2000142,com.example.owner/.Main,app-request]",
+                "am_finish_activity: [10,1122,2000142,com.example.owner/.Main,finishActivity]",
+                "wm_destroy_activity: [10,1122,2000142,com.example.owner/.Main,finish-imm:app-request]",
+                "wm_finish_activity: [0,1122,2000142,com.example.owner/.Main,remove-task]",
+                "wm_finish_activity: [10,1122,999,com.example.owner/.Main,remove-task]",
+            ] {
+                feed(1000, event);
+                assert!(scheduler.pending_for_test().is_empty(), "{event}");
+                assert!(!map.lock().unwrap().removal_requested(2000142), "{event}");
+            }
+            feed(10200, &request);
+            assert!(scheduler.pending_for_test().is_empty());
+            assert!(!map.lock().unwrap().removal_requested(2000142));
+            assert!(map.lock().unwrap().get(999).is_none());
+
+            feed(1000, &request);
+            let pending = scheduler.pending_for_test();
+            assert_eq!(pending.len(), 1, "{tag}");
+            assert_eq!(pending[0].package, "com.example.owner");
+            assert_eq!(pending[0].user_id, 10);
+            let first_deadline = pending[0].deadline;
+            assert_eq!(map.lock().unwrap().get(2000142).unwrap().package, "com.example.owner");
+            for event in [
+                "wm_finish_activity: [10,9988,2000142,com.example.owner/.Other,remove-task]",
+                "am_finish_activity: [10,8877,2000142,com.example.viewer/.Other,remove-task]",
+                "wm_destroy_activity: [10,7766,2000142,com.example.viewer/.Document,finish-imm:remove-task]",
+            ] {
+                feed(1000, event);
+                assert_eq!(scheduler.pending_for_test()[0].deadline, first_deadline, "duplicate reset the deadline: {event}");
+            }
+            // Real AOSP activity teardown can lose the original reason. Its
+            // generic task-removal tail must preserve the already arranged stop.
+            let generic_removal = if tag == "am_finish_activity" {
+                "am_remove_task: [2000142,3]"
+            } else {
+                "wm_task_removed: [2000142,2000142,-1,removeChild:removeChild]"
+            };
+            feed(1000, generic_removal);
+            assert!(map.lock().unwrap().get(2000142).is_none());
+            assert!(map.lock().unwrap().removal_requested(2000142));
+            assert_eq!(scheduler.pending_for_test()[0].deadline, first_deadline);
+
+            // A new observed lifecycle can be removed again. Returning to its
+            // foreground cancels the stop, and late cleanup cannot revive it.
+            for foreground in [
+                "wm_task_to_front: [10,2000142]",
+                "wm_resume_activity: [10,1122,2000142,com.example.owner/.Main]",
+                "wm_resume_activity: [10,2233,2000142,com.example.viewer/.Document]",
+            ] {
+                feed(1000, "wm_create_task: [10,2000142,2000142,0]");
+                feed(1000, "wm_create_activity: [10,1122,2000142,com.example.owner/.Main]");
+                assert!(scheduler.pending_for_test().is_empty());
+                feed(1000, &request);
+                assert_eq!(scheduler.pending_for_test().len(), 1);
+                feed(1000, "wm_resume_activity: [10,2000142,com.example.viewer/.Document]");
+                assert_eq!(scheduler.pending_for_test().len(), 1, "a token without an explicit task must not cancel the owner");
+                {
+                    let mut tasks = map.lock().unwrap();
+                    tasks.begin_task(143, -1);
+                    tasks.bind_activity(143, "com.example.owner".into(), "com.example.owner/.Main".into(), -1);
+                }
+                feed(1000, "wm_resume_activity: [-1,2233,143,com.example.viewer/.Document]");
+                assert_eq!(scheduler.pending_for_test().len(), 1, "unknown users must not expand owner cancellation");
+                feed(1000, "wm_resume_activity: [0,2233,2000142,com.example.viewer/.Document]");
+                assert_eq!(scheduler.pending_for_test().len(), 1, "another user must not cancel the task owner");
+                feed(1000, foreground);
+                assert!(scheduler.pending_for_test().is_empty());
+                feed(1000, &request);
+                feed(1000, "wm_destroy_activity: [10,7766,2000142,com.example.viewer/.Document,finish-imm:remove-task]");
+                assert!(scheduler.pending_for_test().is_empty());
+                feed(1000, generic_removal);
+                feed(1000, "wm_task_removed: [2000142,2000142,-1,remove-task]");
+                assert!(scheduler.pending_for_test().is_empty());
+
+                // A Recents refresh is not evidence of a new lifecycle and
+                // cannot re-target a consumed request to a different owner.
+                map.lock().unwrap().seed_from_entries(vec![RecentTaskEntry {
+                    task_id: 2000142, user_id: 10, package: "com.example.replacement".into(),
+                    component: "com.example.replacement/.Main".into(),
+                }]);
+                feed(1000, &request);
+                feed(1000, "wm_task_removed: [2000142,2000142,-1,remove-task]");
+                assert!(scheduler.pending_for_test().is_empty());
+                assert!(map.lock().unwrap().removal_requested(2000142));
+            }
+
+            // A request seen while paused is still consumed. Unpausing must
+            // not turn its remaining cleanup events into a fresh request.
+            feed(1000, "wm_create_task: [10,2000142,2000142,0]");
+            feed(1000, "wm_create_activity: [10,1122,2000142,com.example.owner/.Main]");
+            fs::write(dir.join("paused"), "1\n").unwrap();
+            cfg.reload_if_changed(&dir, true);
+            feed(1000, &request);
+            assert!(scheduler.pending_for_test().is_empty());
+            assert!(map.lock().unwrap().removal_requested(2000142));
+            fs::remove_file(dir.join("paused")).unwrap();
+            cfg.reload_if_changed(&dir, true);
+            feed(1000, &request);
+            feed(1000, "wm_destroy_activity: [10,7766,2000142,com.example.viewer/.Document,finish-imm:remove-task]");
+            feed(1000, "wm_task_removed: [2000142,2000142,-1,remove-task]");
+            assert!(scheduler.pending_for_test().is_empty());
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
 
     #[test]
     fn authentic_event_sequence_keeps_task_owner_and_android_user() {
@@ -597,17 +785,55 @@ mod regression_tests {
             "wm_create_task: [10,142,142,0]",
             "wm_create_activity: [10,1122,142,com.example.owner/.Main]",
             "wm_create_activity: [10,2233,142,com.example.viewer/.Document]",
+            "wm_task_to_front: [10,142]",
+            "wm_resume_activity: [10,1122,142,com.example.owner/.Main]",
+            "wm_pause_activity: [10,1122,com.example.owner/.Main,userLeaving=true]",
+            "wm_resume_activity: [10,3344,1,com.android.launcher3/.Launcher]",
+            "wm_stop_activity: [10,1122,com.example.owner/.Main]",
             "wm_resume_activity: [10,2233,142,com.example.viewer/.Document]",
-            "wm_task_removed: [142,142,0,removeTask]",
         ];
         for event in events {
             handle_log_line_checked(&format!("12-02 21:01:00.000 1000 100 101 I {event}"), &mut gate, None,
                 &map, &cfg, &scheduler, &counters, &logger, &|| {});
+            assert!(scheduler.pending_for_test().is_empty(), "foreground/background event scheduled work: {event}");
         }
-        let pending = scheduler.pending_for_test();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].package, "com.example.owner");
-        assert_eq!(pending[0].user_id, 10);
+        assert_eq!(map.lock().unwrap().get(142).unwrap().package, "com.example.owner");
+
+        // A trusted task-removal tag alone is insufficient. Stack migration,
+        // automatic trimming and generic lifecycle cleanup are not card removal.
+        for event in [
+            "am_remove_task: [142,3]",
+            "wm_task_removed: [142,142,0]",
+            "wm_task_removed: [142,142,0,removeTask]",
+            "wm_task_removed: [142,142,0,removeChild:finishActivity]",
+            "wm_task_removed: [142,142,0,reParentTask:remove-task]",
+            "wm_task_removed: [142,142,0,dismiss:pip]",
+            "wm_task_removed: [142,142,0,recent-task-trimmed]",
+        ] {
+            map.lock().unwrap().upsert(142, "com.example.owner".into(), "com.example.owner/.Main".into(), 10);
+            handle_log_line_checked(&format!("12-02 21:01:00.000 1000 100 101 I {event}"), &mut gate, None,
+                &map, &cfg, &scheduler, &counters, &logger, &|| {});
+            assert!(scheduler.pending_for_test().is_empty(), "ambiguous/internal removal scheduled work: {event}");
+        }
+
+        for event in [
+            "wm_task_removed: [142,142,0,remove-task]",
+            "wm_task_removed: [142,removeChild:remove-task last r=ActivityRecord{123 u10 com.example.viewer/.Document} in t=Task{abc #142}]",
+            "wm_task_removed: [142,142,0,remove-task, last child = ActivityRecord{123 u10 com.example.viewer/.Document} in Task{abc #142}]",
+        ] {
+            scheduler.cancel_package_user(10, "com.example.owner");
+            {
+                let mut tasks = map.lock().unwrap();
+                tasks.begin_task(142, 10);
+                tasks.bind_activity(142, "com.example.owner".into(), "com.example.owner/.Main".into(), 10);
+            }
+            handle_log_line_checked(&format!("12-02 21:01:00.000 1000 100 101 I {event}"), &mut gate, None,
+                &map, &cfg, &scheduler, &counters, &logger, &|| {});
+            let pending = scheduler.pending_for_test();
+            assert_eq!(pending.len(), 1, "verified removal did not schedule: {event}");
+            assert_eq!(pending[0].package, "com.example.owner");
+            assert_eq!(pending[0].user_id, 10);
+        }
         assert_eq!(counters.active_fg_target_snapshot(), (10, "com.example.viewer".into()));
         // The event bridge must keep rejecting unauthenticated events after live traffic.
         handle_log_line_checked("12-02 21:01:01.000 10200 100 101 I wm_resume_activity: [10,1122,142,com.example.owner/.Main]",
