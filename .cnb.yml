@@ -1,0 +1,85 @@
+.sync-assets-licenses: &sync-assets-licenses
+  name: 检查并增量同步 ASSETS_LICENSES.md（默认停用）
+  image: python:3.12-bookworm
+  if: '[ "${ENABLE_MANIFEST_SYNC:-false}" = "true" ]'
+  script: |
+    set -eu
+    export MIRROR_WEB_ENDPOINT="${CNB_WEB_ENDPOINT:-}"
+    export MIRROR_REPO_SLUG="${CNB_REPO_SLUG:-}"
+    export MIRROR_TOKEN_USER="${CNB_TOKEN_USER_NAME:-cnb}"
+    export MIRROR_TOKEN="${CNB_TOKEN:-}"
+    export MIRROR_BRANCH="${CNB_BRANCH:-main}"
+    export MIRROR_REF_TYPE="${CNB_REF_TYPE:-}"
+    export MIRROR_COMMITTER_NAME="cnb"
+    export MIRROR_COMMITTER_EMAIL="noreply@cnb.local"
+    export MIRROR_NOREPLY_DOMAIN="cnb."
+    python3 .github/scripts/sync_assets_licenses.py mirror
+
+.check-daemon-and-modules: &check-daemon-and-modules
+  name: Rust 守护进程单测、ShellCheck 与 POSIX Sh 集成测试
+  image: rust:bookworm
+  script: |
+    set -eu
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends shellcheck dash busybox >/dev/null
+    RUSTFLAGS="-D warnings" cargo test --manifest-path daemon/Cargo.toml
+    RUSTFLAGS="-D warnings" cargo check --manifest-path daemon/Cargo.toml --all-targets
+    shellcheck -s sh \
+      module/lib/common.sh \
+      module/customize.sh \
+      module/service.sh \
+      module/action.sh \
+      module/uninstall.sh \
+      module/control.sh \
+      module/META-INF/com/google/android/update-binary \
+      build.sh \
+      tests/shell_test.sh
+    sh tests/shell_test.sh
+    dash tests/shell_test.sh
+    busybox sh tests/shell_test.sh
+
+.check-webui-and-meta: &check-webui-and-meta
+  name: WebUI 单元测试与项目元数据校验
+  image: node:22-bookworm-slim
+  script: |
+    set -eu
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3 >/dev/null
+    node --test tests/webui.test.mjs
+    python3 - <<'PY'
+    import json
+    with open("meta.json", encoding="utf-8") as fh:
+        data = json.load(fh)
+    assert data["schemaVersion"] == 1
+    assert data["slug"] == "swipereaper"
+    PY
+
+$:
+  web_trigger_check:
+    - name: 手动构建检查（不发布）
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 4
+      lock:
+        key: checks_manual
+        wait: true
+        cancel-in-wait: true
+      stages:
+        - *check-daemon-and-modules
+        - *check-webui-and-meta
+
+  web_trigger_assets_licenses:
+    - name: 手动校验并增量同步 ASSETS_LICENSES.md
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 4
+      docker:
+        image: python:3.12-bookworm
+      env:
+        ENABLE_MANIFEST_SYNC: "true"
+      lock:
+        key: assets_licenses_manual
+        wait: true
+        cancel-in-wait: true
+      stages:
+        - *sync-assets-licenses

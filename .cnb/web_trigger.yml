@@ -1,0 +1,11 @@
+branch:
+  - reg: ^main$
+    buttons:
+      - name: 手动构建检查
+        description: 运行 Rust 单测、ShellCheck、POSIX Sh 集成测试与 WebUI 单元测试，不执行发布
+        event: web_trigger_check
+        groupName: 检查
+        permissions:
+          roles:
+            - owner
+            - master

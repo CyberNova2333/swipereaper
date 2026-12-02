@@ -1,0 +1,56 @@
+name: 自动同步 ASSETS_LICENSES
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: '执行模式（sync 自动同步提交 / check 仅核对不改文件）'
+        required: false
+        type: choice
+        default: 'sync'
+        options:
+          - 'sync'
+          - 'check'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: assets-licenses-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check-assets-licenses:
+    if: ${{ inputs.mode == 'check' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 .github/scripts/sync_assets_licenses.py github --check
+
+  sync-assets-licenses:
+    name: 检查并增量同步 ASSETS_LICENSES.md
+    if: ${{ inputs.mode != 'check' && github.ref_type == 'branch' && !contains(github.event.head_commit.message, '[skip ci]') }}
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: 检出完整历史
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.ref }}
+          token: ${{ secrets.GH_PAT || github.token }}
+
+      - name: 检查或增量同步 ASSETS_LICENSES.md
+        env:
+          GH_TOKEN: ${{ secrets.AUTHORS_VAR_TOKEN || secrets.GH_PAT || github.token }}
+          SAVED_MANIFEST_HASH: ${{ vars.ASSETS_LICENSES_HASH }}
+          UPDATE_MANIFEST_VAR: ${{ github.ref_name == github.event.repository.default_branch && (secrets.AUTHORS_VAR_TOKEN != '' || secrets.GH_PAT != '') && 'true' || 'false' }}
+        run: python3 .github/scripts/sync_assets_licenses.py github

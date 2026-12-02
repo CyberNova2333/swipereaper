@@ -1,0 +1,188 @@
+name: 构建与发版
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '本次发布版本，例如 1.0.0 或 v1.0.0；留空使用所选 Git 标签或 module.prop 版本'
+        required: false
+        type: string
+        default: ''
+      prerelease:
+        description: '标记为 Pre-release，预发布版本如 1.0.0-rc.1 会自动启用'
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: '以草稿形式创建 GitHub Release'
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: '演练模式：仅构建与校验产物，不发布 GitHub Release'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  metadata:
+    name: 确定发行标签与构建提交
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          MARK_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          requested="$INPUT_TAG"
+          if [[ "$GITHUB_REF_TYPE" == tag && -z "$requested" ]]; then
+            requested="$GITHUB_REF_NAME"
+          fi
+          if [[ -z "$requested" ]]; then
+            requested="$(awk -F= '$1 == "version" { sub(/\r$/, "", $2); print $2; exit }' module/module.prop)"
+          fi
+          version="${requested#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid semantic version: '$requested'"
+            exit 1
+          fi
+          tag="v$version"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$tag" != "v${GITHUB_REF_NAME#v}" ]]; then
+            echo "::error::The requested version differs from the selected tag ref."
+            exit 1
+          fi
+          if git show-ref --verify --quiet "refs/tags/$tag" &&
+             [[ "$(git rev-parse "refs/tags/$tag^{commit}")" != "$(git rev-parse HEAD)" ]]; then
+            echo "::error::Tag $tag already points to another commit. Select that tag as the workflow ref to rebuild it."
+            exit 1
+          fi
+          prerelease=false
+          if [[ "${version%%+*}" == *-* || "$MARK_PRERELEASE" == true ]]; then
+            prerelease=true
+          fi
+          printf 'version=%s\ntag=%s\nis_prerelease=%s\n' "$version" "$tag" "$prerelease" >> "$GITHUB_OUTPUT"
+          printf '发行标签 %s，构建提交 %s\n' "$tag" "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: 验证与打包
+    needs: metadata
+    uses: ./.github/workflows/checks.yml
+    with:
+      release_version: ${{ needs.metadata.outputs.version }}
+
+  publish-release:
+    name: 发布 GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [metadata, build]
+    if: ${{ github.event_name == 'push' || !inputs.dry_run }}
+    concurrency:
+      group: publish-${{ needs.metadata.outputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - name: 检出本次构建提交
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: 下载构建产物
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-package-android-arm64
+          path: dist
+
+      - name: 校验 SHA256SUMS 并生成发布说明
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+          TAG: ${{ needs.metadata.outputs.tag }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS)
+          ZIP_NAME="$(basename "$(find dist -maxdepth 1 -type f -name 'SwipeReaper-*.zip' | head -n 1)")"
+          SHA_TABLE="$(cat dist/SHA256SUMS)"
+
+          cat > release-notes.md <<EOF
+          ## SwipeReaper ${TAG}
+
+          轻量级事件驱动 Android Root 划卡即停模块：监听 \`events\` 日志缓冲区的 \`wm_task_removed\` 事件，在用户主动划掉最近任务卡片后经过可配置防抖延迟执行 \`am force-stop\`，兼容 **Magisk**、**KernelSU** 与 **APatch**（\`arm64-v8a\`）。
+
+          ### 发行产物
+
+          | 产物文件 | 说明 |
+          | :--- | :--- |
+          | \`${ZIP_NAME}\` | 可直接在 Magisk / KernelSU / APatch 中刷入的 \`arm64-v8a\` 模块压缩包（含静态 \`swipereaperd\`、生命周期脚本、MD3 WebUI 与许可证文件） |
+          | \`SHA256SUMS\` | 发行产物 SHA-256 校验清单 |
+
+          ### 校验方式
+
+          \`\`\`bash
+          sha256sum -c SHA256SUMS
+          \`\`\`
+
+          ### SHA-256 校验和
+
+          \`\`\`text
+          ${SHA_TABLE}
+          \`\`\`
+
+          ---
+          Licensed under **GNU AGPL-3.0-only** with Additional Terms (\`LICENSE-ADDITIONAL_TERMS-zh-CN.md\` / \`LICENSE-ADDITIONAL_TERMS-en.md\`).
+          EOF
+
+          {
+            echo "### Release Summary (${TAG})"
+            echo ""
+            echo "- **Version**: \`${VERSION}\`"
+            echo "- **Prerelease**: \`${{ needs.metadata.outputs.is_prerelease }}\`"
+            echo ""
+            echo '```text'
+            cat dist/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 创建或更新 GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.metadata.outputs.tag }}
+          IS_PRE: ${{ needs.metadata.outputs.is_prerelease }}
+          IS_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse HEAD)"
+          ref="refs/tags/$TAG"
+          remote_ref="$(git ls-remote --refs origin "$ref")"
+          if [[ -z "$remote_ref" ]]; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="$ref" -f sha="$commit" > /dev/null
+          fi
+          git fetch --quiet --no-tags origin "$ref"
+          if [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$commit" ]]; then
+            echo "::error::Tag $TAG no longer points to the built commit $commit"
+            exit 1
+          fi
+
+          flags=(--title "SwipeReaper ${TAG}" --notes-file release-notes.md
+                 "--prerelease=$IS_PRE" "--draft=$IS_DRAFT" --target "$commit" --verify-tag)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" "${flags[@]}"
+          else
+            gh release create "$TAG" dist/* "${flags[@]}"
+          fi

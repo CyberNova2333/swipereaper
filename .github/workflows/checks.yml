@@ -1,0 +1,174 @@
+name: 检查
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+    inputs:
+      release_version:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      skip_packaging:
+        description: '跳过 Android arm64-v8a 静态编译与模块 ZIP 打包'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.workflow }}-${{ inputs.release_version && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Rust 单测、ShellCheck / POSIX Sh 集成测试与 WebUI 测试
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 安装 ShellCheck、Dash 与 BusyBox
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck dash busybox
+
+      - name: 安装 Rust 稳定工具链与 aarch64-linux-android 目标
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android
+
+      - name: 缓存 Rust 依赖与编译产物
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: daemon
+
+      - name: 安装 Node.js 22
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+
+      - name: 运行 Rust 单元测试（零告警）
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          cargo test --manifest-path daemon/Cargo.toml
+          cargo check --manifest-path daemon/Cargo.toml --all-targets
+
+      - name: 运行 ShellCheck 静态检查
+        run: |
+          shellcheck -s sh \
+            module/lib/common.sh \
+            module/customize.sh \
+            module/service.sh \
+            module/action.sh \
+            module/uninstall.sh \
+            module/control.sh \
+            module/META-INF/com/google/android/update-binary \
+            build.sh \
+            tests/shell_test.sh
+
+      - name: 运行 POSIX Sh / Dash / BusyBox Ash 集成测试
+        run: |
+          sh tests/shell_test.sh
+          dash tests/shell_test.sh
+          busybox sh tests/shell_test.sh
+
+      - name: 运行 WebUI 单元测试
+        run: node --test tests/webui.test.mjs
+
+      - name: 校验项目元数据 meta.json 格式
+        run: |
+          python3 - <<'PY'
+          import json
+          with open("meta.json", encoding="utf-8") as fh:
+              data = json.load(fh)
+          for key in ("schemaVersion", "slug", "name", "title", "visibility", "status", "category", "repository", "primaryLanguage", "techStack", "summary", "highlights"):
+              assert key in data, f"Missing meta.json key: {key}"
+          assert data["schemaVersion"] == 1
+          assert data["slug"] == "swipereaper"
+          PY
+
+  package:
+    name: 编译静态 arm64-v8a 守护进程并构建模块 ZIP
+    runs-on: ubuntu-24.04
+    needs: [test]
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_packaging) }}
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 安装 Rust 稳定工具链与 aarch64-linux-android 目标
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android
+
+      - name: 缓存 Rust 依赖与编译产物
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: daemon
+
+      - name: 定位 Android NDK
+        id: ndk
+        run: |
+          NDK_PATH="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          if [ -z "$NDK_PATH" ] && [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/ndk" ]; then
+            NDK_PATH="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          fi
+          echo "ndk_path=$NDK_PATH" >> "$GITHUB_OUTPUT"
+          test -d "$NDK_PATH"
+
+      - name: 构建静态二进制与模块 ZIP 并生成 SHA256SUMS
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk_path }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+        run: |
+          set -euo pipefail
+          chmod +x build.sh
+          if [ -z "${RELEASE_VERSION:-}" ]; then
+            unset RELEASE_VERSION
+          fi
+          ./build.sh
+          ZIP_FILE="$(find dist -maxdepth 1 -type f -name 'SwipeReaper-*.zip' | head -n 1)"
+          test -f "$ZIP_FILE"
+          unzip -l "$ZIP_FILE"
+
+          TMP_BIN_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_BIN_DIR"' EXIT
+          unzip -p "$ZIP_FILE" bin/swipereaperd > "$TMP_BIN_DIR/swipereaperd"
+          BIN_INFO="$(file "$TMP_BIN_DIR/swipereaperd")"
+          echo "swipereaperd: $BIN_INFO"
+          echo "$BIN_INFO" | grep -q "ARM aarch64"
+          echo "$BIN_INFO" | grep -q "statically linked"
+
+          (
+            cd dist
+            sha256sum "$(basename "$ZIP_FILE")" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          cat dist/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传 CI 预览构建产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-package-android-arm64
+          path: dist/
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 14
