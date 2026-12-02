@@ -4,6 +4,8 @@ import {
   buildCommand,
   createApiClient,
   enrichAppLabels,
+  enrichAppMeta,
+  getAppIconUrl,
   isCoreProtectedPackage,
   isValidPackageName,
   validateApps,
@@ -141,6 +143,11 @@ test('package validator, core-protection check, and buildCommand allowlist rejec
   };
   assert.equal(buildCommand('list-add', ['whitelist', evilPkg]).endsWith('com.tencent.mm'), true);
 
+  assert.equal(getAppIconUrl('com.tencent.mm'), 'ksu://icon/com.tencent.mm');
+  assert.equal(getAppIconUrl('android'), 'ksu://icon/android');
+  assert.equal(getAppIconUrl('com.bad;rm'), '');
+  assert.equal(getAppIconUrl(''), '');
+
   assert.throws(() => buildCommand('set-config', ['DELAY_MS', '50']));
   assert.throws(() => buildCommand('set-config', ['DELAY_MS', '99999']));
   assert.throws(() => buildCommand('set-config', ['MODE', 'invalid']));
@@ -218,7 +225,7 @@ test('validateStatus, validateApps, and createApiClient enforce schema, FIFO ser
   assert.equal(maxConcurrent, 1);
 });
 
-test('enrichAppLabels chunks asynchronously, skips cached labels, and recovers from failing slices', async () => {
+test('enrichAppLabels and enrichAppMeta chunk asynchronously, skip cached items, and recover from failing slices', async () => {
   const prevKsu = globalThis.ksu;
   const queries = [];
   globalThis.ksu = {
@@ -231,7 +238,13 @@ test('enrichAppLabels chunks asynchronously, skips cached labels, and recovers f
           if (pkgs.includes('com.missing.app')) {
             throw new Error('NameNotFoundException');
           }
-          return JSON.stringify(pkgs.map(p => ({ packageName: p, appLabel: `Label:${p}` })));
+          return JSON.stringify(pkgs.map((p, idx) => ({
+            packageName: p,
+            appLabel: `Label:${p}`,
+            versionName: `1.${idx}.0`,
+            uid: 10100 + idx,
+            isSystem: p.startsWith('com.android.'),
+          })));
         },
       };
     },
@@ -254,6 +267,15 @@ test('enrichAppLabels chunks asynchronously, skips cached labels, and recovers f
     assert.equal(result.has('com.missing.app'), false);
     assert.equal(batches.length, 1);
     assert.ok(!queries.some(q => q.includes('com.cached.app')));
+
+    const metaRes = await enrichAppMeta(['com.a.one', 'com.android.shell'], { batchSize: 10 });
+    assert.deepEqual(metaRes.get('com.android.shell'), {
+      label: 'Label:com.android.shell',
+      versionName: '1.1.0',
+      versionCode: null,
+      uid: 10101,
+      isSystem: true,
+    });
   } finally {
     if (prevKsu === undefined) delete globalThis.ksu;
     else globalThis.ksu = prevKsu;
@@ -290,6 +312,22 @@ test('UI formatters, filters, luminance parser, and theme resolver behave consis
   assert.equal(filterApps(apps, '', 'checked', 'whitelist').length, 2);
   assert.equal(filterApps(apps, 'systemui', 'all', 'whitelist').length, 1);
   assert.equal(filterApps(apps, '', 'system', 'whitelist').length, 2);
+  assert.equal(filterApps(apps, '', 'target', 'whitelist').length, 2);
+  assert.equal(filterApps(apps, '', 'all', 'whitelist', new Map(), { showSystemApps: false }).length, 2);
+  const pkgDesc = filterApps(apps, '', 'all', 'whitelist', new Map(), { sortBy: 'pkg', reverseOrder: true });
+  assert.equal(pkgDesc[0].pkg, 'com.vendor.sysbloat');
+  const namedAsc = filterApps(
+    apps,
+    '',
+    'all',
+    'whitelist',
+    new Map([
+      ['com.tencent.mm', 'WeChat'],
+      ['com.example.game', 'Alpha Game'],
+    ]),
+    { sortBy: 'name', showSystemApps: false },
+  );
+  assert.deepEqual(namedAsc.map(a => a.pkg), ['com.example.game', 'com.tencent.mm']);
 
   assert.equal(parseColorLuminance('#00000000'), null);
   assert.equal(parseColorLuminance('rgba(0, 0, 0, 0)'), null);
@@ -418,8 +456,9 @@ class FakeElement {
   dispatchEvent(ev) {
     ev.target = ev.target || this;
     ev.preventDefault = ev.preventDefault || (() => {});
+    ev.stopPropagation = ev.stopPropagation || (() => { ev._stopped = true; });
     for (const fn of this.listeners.get(ev.type) || []) fn(ev);
-    if (this.parentNode) this.parentNode.dispatchEvent(ev);
+    if (!ev._stopped && this.parentNode) this.parentNode.dispatchEvent(ev);
   }
   click() { this.dispatchEvent({ type: 'click', target: this }); }
   closest(selector) {
@@ -483,20 +522,78 @@ function createFakeDoc() {
   reg('strong', 'list-count');
   reg('span', 'active-mode-foot');
   reg('span', 'updated-at');
+  reg('span', 'quick-config-summary');
+  reg('button', 'toggle-quick-config');
+  reg('div', 'quick-config-body');
+  const qModeW = reg('button', '', 'mode-seg-btn');
+  qModeW.dataset.modeOption = 'whitelist';
+  const qModeB = reg('button', '', 'mode-seg-btn');
+  qModeB.dataset.modeOption = 'blacklist';
+  reg('form', 'quick-delay-form');
+  reg('input', 'quick-delay-input');
+  reg('button', 'quick-save-delay');
+  const qAudio = reg('button', 'quick-switch-skip-audio', 'switch config-switch');
+  qAudio.dataset.configKey = 'SKIP_ACTIVE_AUDIO';
+  const qSys = reg('button', 'quick-switch-allow-system', 'switch config-switch');
+  qSys.dataset.configKey = 'ALLOW_SYSTEM_APPS';
+
   reg('h2', 'apps-list-title');
   reg('p', 'apps-mode-hint');
-  reg('button', 'reload-apps');
+  reg('button', 'toggle-show-system');
+  reg('button', 'btn-apps-menu');
+  const optionsMenu = reg('div', 'apps-options-menu');
+  optionsMenu.hidden = true;
+  for (const s of ['selected', 'name', 'pkg']) {
+    const sb = new FakeElement('button');
+    sb.dataset.sortOption = s;
+    optionsMenu.appendChild(sb);
+  }
+  const menuShowSys = new FakeElement('button', 'menu-show-system');
+  byId.set('menu-show-system', menuShowSys);
+  optionsMenu.appendChild(menuShowSys);
+  const menuRev = new FakeElement('button', 'menu-reverse-order');
+  byId.set('menu-reverse-order', menuRev);
+  optionsMenu.appendChild(menuRev);
+  const menuManual = new FakeElement('button', 'menu-toggle-manual');
+  byId.set('menu-toggle-manual', menuManual);
+  optionsMenu.appendChild(menuManual);
+  const reloadBtn = new FakeElement('button', 'reload-apps');
+  byId.set('reload-apps', reloadBtn);
+  optionsMenu.appendChild(reloadBtn);
+
   reg('input', 'app-search');
-  for (const f of ['all', 'checked', 'thirdParty', 'system']) {
+  const searchClear = reg('button', 'app-search-clear');
+  searchClear.hidden = true;
+  for (const f of ['all', 'checked', 'target', 'thirdParty']) {
     const c = reg('button', '', 'app-filter-chip');
     c.dataset.appFilter = f;
   }
-  reg('form', 'manual-pkg-form');
-  const pkgListSelect = reg('select', 'manual-pkg-list');
+  const scopeBar = reg('div', 'apps-scope-bar');
+  scopeBar.hidden = true;
+  const scopeText = new FakeElement('span', 'apps-scope-text');
+  byId.set('apps-scope-text', scopeText);
+  scopeBar.appendChild(scopeText);
+  const revealBtn = new FakeElement('button', 'btn-reveal-system');
+  byId.set('btn-reveal-system', revealBtn);
+  scopeBar.appendChild(revealBtn);
+
+  const manualWrap = reg('div', 'manual-pkg-wrap');
+  manualWrap.hidden = true;
+  const manualForm = new FakeElement('form', 'manual-pkg-form');
+  byId.set('manual-pkg-form', manualForm);
+  const pkgListSelect = new FakeElement('select', 'manual-pkg-list');
   pkgListSelect.value = 'whitelist';
-  reg('input', 'manual-pkg-input');
-  reg('button', 'manual-pkg-add');
-  reg('div', 'apps-list');
+  byId.set('manual-pkg-list', pkgListSelect);
+  manualForm.appendChild(pkgListSelect);
+  const pkgInput = new FakeElement('input', 'manual-pkg-input');
+  byId.set('manual-pkg-input', pkgInput);
+  manualForm.appendChild(pkgInput);
+  const pkgAdd = new FakeElement('button', 'manual-pkg-add');
+  byId.set('manual-pkg-add', pkgAdd);
+  manualForm.appendChild(pkgAdd);
+  manualWrap.appendChild(manualForm);
+
+  reg('div', 'apps-list', 'package-list app-card-list');
   reg('div', 'apps-pagination');
 
   reg('p', 'history-count');
@@ -521,9 +618,12 @@ function createFakeDoc() {
     const c = reg('button', '', 'chip-btn');
     c.dataset.delay = d;
   }
-  reg('button', 'switch-skip-audio', 'switch');
-  reg('button', 'switch-allow-system', 'switch');
-  reg('button', 'switch-purge-uninstall', 'switch');
+  const sAudio = reg('button', 'switch-skip-audio', 'switch config-switch');
+  sAudio.dataset.configKey = 'SKIP_ACTIVE_AUDIO';
+  const sSys = reg('button', 'switch-allow-system', 'switch config-switch');
+  sSys.dataset.configKey = 'ALLOW_SYSTEM_APPS';
+  const sPurge = reg('button', 'switch-purge-uninstall', 'switch config-switch');
+  sPurge.dataset.configKey = 'PURGE_ON_UNINSTALL';
   for (const l of ['warn', 'info', 'debug']) {
     const c = reg('button', '', 'log-level-chip');
     c.dataset.logLevel = l;
@@ -616,7 +716,45 @@ test('mountApp end-to-end renders status/apps and handles pause, list toggle, an
 
   assert.equal(doc.getElementById('daemon-status').textContent, '监听运行中');
   assert.equal(doc.getElementById('stop-count').textContent, '5');
+  assert.match(doc.getElementById('quick-config-summary').textContent, /白名单 · 800ms · 音频豁免/);
+
+  // Default showSystemApps = false hides system apps and reveals scope hint bar
+  assert.equal(doc.getElementById('apps-list').querySelectorAll('.switch').length, 2);
+  assert.equal(doc.getElementById('apps-scope-bar').hidden, false);
+  assert.match(doc.getElementById('apps-scope-text').textContent, /1 个系统应用/);
+
+  // Clicking the app card outside .switch toggles the target card cleanly
+  const gameCard = doc.getElementById('apps-list').querySelectorAll('.app-card')[1];
+  assert.ok(gameCard);
+  assert.ok(gameCard.querySelectorAll('.app-icon-fallback').length === 1);
+  gameCard.click();
+  await new Promise(r => setTimeout(r, 20));
+  assert.ok(statusData.whitelist.includes('com.example.game'));
+
+  // Toggle system apps visible via toolbar button -> reveals com.android.systemui & hides hint bar
+  doc.getElementById('toggle-show-system').click();
   assert.equal(doc.getElementById('apps-list').querySelectorAll('.switch').length, 3);
+  assert.equal(doc.getElementById('apps-scope-bar').hidden, true);
+  assert.equal(doc.getElementById('toggle-show-system').getAttribute('aria-pressed'), 'true');
+
+  // Clicking a core-protected card explains protection guard in toast
+  const sysCard = doc.getElementById('apps-list').querySelectorAll('.app-card')[2];
+  sysCard.click();
+  assert.match(doc.getElementById('toast').textContent, /核心\/桌面\/输入法保护/);
+
+  // Quick-config delay form updates DELAY_MS directly and syncs #panel-policy
+  doc.getElementById('quick-delay-input').value = '1200';
+  doc.getElementById('quick-delay-form').dispatchEvent({ type: 'submit' });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(statusData.config.delayMs, 1200);
+  assert.equal(doc.getElementById('delay-input').value, '1200');
+  assert.match(doc.getElementById('quick-config-summary').textContent, /1200ms/);
+
+  // Collapsing & expanding quick-config card works cleanly
+  doc.getElementById('toggle-quick-config').click();
+  assert.equal(doc.getElementById('quick-config-body').hidden, true);
+  doc.getElementById('toggle-quick-config').click();
+  assert.equal(doc.getElementById('quick-config-body').hidden, false);
 
   // Upgraded querySelectorAll verifies delay preset buttons actually work
   const preset1500 = doc.querySelectorAll('.chip-btn[data-delay="1500"]')[0];
@@ -658,158 +796,207 @@ test('mountApp end-to-end renders status/apps and handles pause, list toggle, an
   ctrl.destroy();
 });
 
-test('MODE=whitelist + ALLOW_SYSTEM_APPS=true routes system app switches to blacklist, blocks protected add, and paginates >200 apps', async () => {
-  const doc = createFakeDoc();
-  const calls = [];
-  const statusData = makeValidStatus({
-    config: {
-      mode: 'whitelist',
-      delayMs: 800,
-      skipActiveAudio: true,
-      allowSystemApps: true,
-      logLevel: 'info',
-      purgeOnUninstall: false,
+test('MODE=whitelist + ALLOW_SYSTEM_APPS=true auto-reveals system apps, routes blacklist, supports card icons/options menu, and paginates >200 apps', async () => {
+  const prevKsu = globalThis.ksu;
+  globalThis.ksu = {
+    pm() {
+      return {
+        version: () => 2,
+        getPackagesInfo(json) {
+          const pkgs = JSON.parse(json);
+          return JSON.stringify(pkgs.map(p => ({ packageName: p, appLabel: p === 'com.tencent.mm' ? '微信' : `App:${p}`, versionName: '2.0', uid: 10200 })));
+        },
+      };
     },
-    whitelist: ['com.tencent.mm', 'com.android.systemui'],
-    blacklist: [],
-  });
-  const manyApps = Array.from({ length: 220 }, (_, i) => ({
-    pkg: `com.example.pkg${String(i).padStart(3, '0')}`,
-    thirdParty: true,
-    whitelisted: false,
-    blacklisted: false,
-    coreProtected: false,
-    defaultLauncher: false,
-    activeIme: false,
-    target: true,
-  }));
-  const appsData = {
-    ok: true,
-    mode: 'whitelist',
-    apps: [
-      {
-        pkg: 'com.tencent.mm',
-        thirdParty: true,
-        whitelisted: true,
-        blacklisted: false,
-        coreProtected: false,
-        defaultLauncher: false,
-        activeIme: false,
-        target: false,
-      },
-      {
-        pkg: 'com.vendor.sysbloat',
-        thirdParty: false,
-        whitelisted: false,
-        blacklisted: false,
-        coreProtected: false,
-        defaultLauncher: false,
-        activeIme: false,
-        target: false,
-      },
-      {
-        pkg: 'com.android.systemui',
-        thirdParty: false,
-        whitelisted: true,
-        blacklisted: false,
-        coreProtected: true,
-        defaultLauncher: false,
-        activeIme: false,
-        target: false,
-      },
-      ...manyApps,
-    ],
   };
 
-  let failApps = false;
-  const api = async (cmd, ...args) => {
-    calls.push([cmd, ...args]);
-    if (cmd === 'status') return structuredClone(statusData);
-    if (cmd === 'apps') {
-      if (failApps) throw new Error('apps timeout');
-      return structuredClone(appsData);
-    }
-    if (cmd === 'list-toggle' || cmd === 'list-add') {
-      const [listName, pkg] = args;
-      const listArr = listName === 'whitelist' ? statusData.whitelist : statusData.blacklist;
-      const appObj = appsData.apps.find(a => a.pkg === pkg);
-      if (cmd === 'list-add' || !listArr.includes(pkg)) {
-        if (!listArr.includes(pkg)) listArr.push(pkg);
-        if (appObj) appObj[listName === 'whitelist' ? 'whitelisted' : 'blacklisted'] = true;
-      } else {
-        statusData[listName] = listArr.filter(p => p !== pkg);
+  try {
+    const doc = createFakeDoc();
+    const calls = [];
+    const statusData = makeValidStatus({
+      config: {
+        mode: 'whitelist',
+        delayMs: 800,
+        skipActiveAudio: true,
+        allowSystemApps: false,
+        logLevel: 'info',
+        purgeOnUninstall: false,
+      },
+      whitelist: ['com.tencent.mm', 'com.android.systemui'],
+      blacklist: [],
+    });
+    const manyApps = Array.from({ length: 220 }, (_, i) => ({
+      pkg: `com.example.pkg${String(i).padStart(3, '0')}`,
+      thirdParty: true,
+      whitelisted: false,
+      blacklisted: false,
+      coreProtected: false,
+      defaultLauncher: false,
+      activeIme: false,
+      target: true,
+    }));
+    const appsData = {
+      ok: true,
+      mode: 'whitelist',
+      apps: [
+        {
+          pkg: 'com.tencent.mm',
+          thirdParty: true,
+          whitelisted: true,
+          blacklisted: false,
+          coreProtected: false,
+          defaultLauncher: false,
+          activeIme: false,
+          target: false,
+        },
+        {
+          pkg: 'com.vendor.sysbloat',
+          thirdParty: false,
+          whitelisted: false,
+          blacklisted: false,
+          coreProtected: false,
+          defaultLauncher: false,
+          activeIme: false,
+          target: false,
+        },
+        {
+          pkg: 'com.android.systemui',
+          thirdParty: false,
+          whitelisted: true,
+          blacklisted: false,
+          coreProtected: true,
+          defaultLauncher: false,
+          activeIme: false,
+          target: false,
+        },
+        ...manyApps,
+      ],
+    };
+
+    let failApps = false;
+    const api = async (cmd, ...args) => {
+      calls.push([cmd, ...args]);
+      if (cmd === 'status') return structuredClone(statusData);
+      if (cmd === 'apps') {
+        if (failApps) throw new Error('apps timeout');
+        return structuredClone(appsData);
+      }
+      if (cmd === 'set-config' && args[0] === 'ALLOW_SYSTEM_APPS') {
+        statusData.config.allowSystemApps = args[1] === 'true';
+        return { ok: true, message: 'updated' };
+      }
+      if (cmd === 'list-toggle' || cmd === 'list-add') {
+        const [listName, pkg] = args;
+        const listArr = listName === 'whitelist' ? statusData.whitelist : statusData.blacklist;
+        const appObj = appsData.apps.find(a => a.pkg === pkg);
+        if (cmd === 'list-add' || !listArr.includes(pkg)) {
+          if (!listArr.includes(pkg)) listArr.push(pkg);
+          if (appObj) appObj[listName === 'whitelist' ? 'whitelisted' : 'blacklisted'] = true;
+        } else {
+          statusData[listName] = listArr.filter(p => p !== pkg);
+          if (appObj) appObj[listName === 'whitelist' ? 'whitelisted' : 'blacklisted'] = false;
+        }
+        return { ok: true, message: 'ok' };
+      }
+      if (cmd === 'list-remove') {
+        const [listName, pkg] = args;
+        statusData[listName] = statusData[listName].filter(p => p !== pkg);
+        const appObj = appsData.apps.find(a => a.pkg === pkg);
         if (appObj) appObj[listName === 'whitelist' ? 'whitelisted' : 'blacklisted'] = false;
+        return { ok: true, message: 'removed' };
+      }
+      if (cmd === 'reset-config') {
+        statusData.config.allowSystemApps = false;
+        return { ok: true, message: 'reset' };
       }
       return { ok: true, message: 'ok' };
-    }
-    if (cmd === 'list-remove') {
-      const [listName, pkg] = args;
-      statusData[listName] = statusData[listName].filter(p => p !== pkg);
-      const appObj = appsData.apps.find(a => a.pkg === pkg);
-      if (appObj) appObj[listName === 'whitelist' ? 'whitelisted' : 'blacklisted'] = false;
-      return { ok: true, message: 'removed' };
-    }
-    if (cmd === 'reset-config') {
-      statusData.config.allowSystemApps = false;
-      return { ok: true, message: 'reset' };
-    }
-    return { ok: true, message: 'ok' };
-  };
+    };
 
-  const ctrl = mountApp(doc, api, { autoPollMs: 0 });
-  await new Promise(r => setTimeout(r, 25));
+    const ctrl = mountApp(doc, api, { autoPollMs: 0, showSystemApps: false });
+    await new Promise(r => setTimeout(r, 25));
 
-  // Initial pagination caps at 200 and exposes Load More
-  assert.equal(doc.getElementById('apps-list').querySelectorAll('.switch').length, 200);
-  const loadMoreBtn = doc.getElementById('apps-load-more');
-  assert.ok(loadMoreBtn);
-  loadMoreBtn.click();
-  assert.equal(doc.getElementById('apps-list').querySelectorAll('.switch').length, 223);
+    // Initial pagination caps at 200 (from 221 third-party apps since showSystemApps starts false)
+    assert.equal(doc.getElementById('apps-list').querySelectorAll('.switch').length, 200);
+    assert.equal(doc.getElementById('apps-scope-bar').hidden, false);
 
-  // Non-protected system app switch routes to blacklist in whitelist mode
-  const sysSwitch = doc.querySelectorAll('.switch[data-pkg="com.vendor.sysbloat"]')[0];
-  assert.ok(sysSwitch);
-  assert.equal(sysSwitch.dataset.listKey, 'blacklist');
-  assert.equal(sysSwitch.disabled, false);
-  sysSwitch.click();
-  await new Promise(r => setTimeout(r, 25));
-  assert.ok(calls.some(c => c[0] === 'list-toggle' && c[1] === 'blacklist' && c[2] === 'com.vendor.sysbloat'));
-  assert.ok(statusData.blacklist.includes('com.vendor.sysbloat'));
+    // Turning ALLOW_SYSTEM_APPS ON from quick-config automatically reveals hidden system apps and syncs Tab 3
+    doc.getElementById('quick-switch-allow-system').click();
+    await new Promise(r => setTimeout(r, 25));
+    assert.equal(statusData.config.allowSystemApps, true);
+    assert.equal(doc.getElementById('switch-allow-system').getAttribute('aria-checked'), 'true');
+    assert.equal(doc.getElementById('toggle-show-system').getAttribute('aria-pressed'), 'true');
+    assert.equal(doc.getElementById('apps-scope-bar').hidden, true);
 
-  // Trapped core-protected item already in whitelist.txt remains removable via list-remove
-  const trappedSwitch = doc.querySelectorAll('.switch[data-pkg="com.android.systemui"]')[0];
-  assert.ok(trappedSwitch);
-  assert.equal(trappedSwitch.disabled, false);
-  assert.equal(trappedSwitch.dataset.actionMode, 'remove');
-  trappedSwitch.click();
-  await new Promise(r => setTimeout(r, 25));
-  assert.ok(calls.some(c => c[0] === 'list-remove' && c[1] === 'whitelist' && c[2] === 'com.android.systemui'));
+    const loadMoreBtn = doc.getElementById('apps-load-more');
+    assert.ok(loadMoreBtn);
+    loadMoreBtn.click();
+    assert.equal(doc.getElementById('apps-list').querySelectorAll('.switch').length, 223);
 
-  // Manual add rejects core-protected & active launcher/IME while preserving input
-  doc.getElementById('manual-pkg-input').value = 'io.github.a13e300.ksuwebui';
-  doc.getElementById('manual-pkg-form').dispatchEvent({ type: 'submit' });
-  await new Promise(r => setTimeout(r, 15));
-  assert.equal(doc.getElementById('manual-pkg-input').value, 'io.github.a13e300.ksuwebui');
-  assert.ok(!calls.some(c => c[0] === 'list-add' && c[2] === 'io.github.a13e300.ksuwebui'));
+    // BakaSU-style card renders icon image (ksu://icon/...), monogram fallback, and compact .app-tag pills
+    const firstCard = doc.getElementById('apps-list').querySelectorAll('.app-card')[0];
+    const iconImg = firstCard.querySelectorAll('.app-icon-img')[0];
+    assert.ok(iconImg);
+    assert.equal(iconImg.src, 'ksu://icon/com.tencent.mm');
+    assert.ok(firstCard.querySelectorAll('.app-tag').length >= 2);
 
-  // Manual add explicitly targeting blacklist works in whitelist mode
-  doc.getElementById('manual-pkg-list').value = 'blacklist';
-  doc.getElementById('manual-pkg-input').value = 'com.vendor.extra';
-  doc.getElementById('manual-pkg-form').dispatchEvent({ type: 'submit' });
-  await new Promise(r => setTimeout(r, 25));
-  assert.ok(calls.some(c => c[0] === 'list-add' && c[1] === 'blacklist' && c[2] === 'com.vendor.extra'));
-  assert.equal(doc.getElementById('manual-pkg-input').value, '');
+    // Non-protected system app switch routes to blacklist in whitelist mode
+    const sysSwitch = doc.querySelectorAll('.switch[data-pkg="com.vendor.sysbloat"]')[0];
+    assert.ok(sysSwitch);
+    assert.equal(sysSwitch.dataset.listKey, 'blacklist');
+    assert.equal(sysSwitch.disabled, false);
+    sysSwitch.click();
+    await new Promise(r => setTimeout(r, 25));
+    assert.ok(calls.some(c => c[0] === 'list-toggle' && c[1] === 'blacklist' && c[2] === 'com.vendor.sysbloat'));
+    assert.ok(statusData.blacklist.includes('com.vendor.sysbloat'));
 
-  // Even if apps query fails on reset-config, reconcileAppsWithStatus keeps system switches aligned with status
-  failApps = true;
-  doc.getElementById('btn-reset-config').click();
-  doc.getElementById('btn-reset-config').click();
-  await new Promise(r => setTimeout(r, 25));
-  const afterReset = reconcileAppsWithStatus(appsData, statusData);
-  const sysAfter = afterReset.find(a => a.pkg === 'com.vendor.sysbloat');
-  assert.equal(sysAfter.target, false);
+    // Trapped core-protected item already in whitelist.txt remains removable via list-remove
+    const trappedSwitch = doc.querySelectorAll('.switch[data-pkg="com.android.systemui"]')[0];
+    assert.ok(trappedSwitch);
+    assert.equal(trappedSwitch.disabled, false);
+    assert.equal(trappedSwitch.dataset.actionMode, 'remove');
+    trappedSwitch.click();
+    await new Promise(r => setTimeout(r, 25));
+    assert.ok(calls.some(c => c[0] === 'list-remove' && c[1] === 'whitelist' && c[2] === 'com.android.systemui'));
 
-  ctrl.destroy();
+    // Overflow options menu: sort by package name reversed, expand manual pkg box, and dismiss on outside click
+    doc.getElementById('btn-apps-menu').click();
+    assert.equal(doc.getElementById('apps-options-menu').hidden, false);
+    doc.querySelectorAll('[data-sort-option="pkg"]')[0].click();
+    doc.getElementById('menu-reverse-order').click();
+    assert.equal(doc.getElementById('apps-list').querySelectorAll('.app-card')[0].dataset.pkg, 'com.vendor.sysbloat');
+    doc.getElementById('menu-toggle-manual').click();
+    assert.equal(doc.getElementById('manual-pkg-wrap').hidden, false);
+    assert.equal(doc.getElementById('apps-options-menu').hidden, true);
+
+    // Manual add rejects core-protected & active launcher/IME while preserving input
+    doc.getElementById('manual-pkg-input').value = 'io.github.a13e300.ksuwebui';
+    doc.getElementById('manual-pkg-form').dispatchEvent({ type: 'submit' });
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(doc.getElementById('manual-pkg-input').value, 'io.github.a13e300.ksuwebui');
+    assert.ok(!calls.some(c => c[0] === 'list-add' && c[2] === 'io.github.a13e300.ksuwebui'));
+
+    // Manual add explicitly targeting blacklist works in whitelist mode
+    doc.getElementById('manual-pkg-list').value = 'blacklist';
+    doc.getElementById('manual-pkg-input').value = 'com.vendor.extra';
+    doc.getElementById('manual-pkg-form').dispatchEvent({ type: 'submit' });
+    await new Promise(r => setTimeout(r, 25));
+    assert.ok(calls.some(c => c[0] === 'list-add' && c[1] === 'blacklist' && c[2] === 'com.vendor.extra'));
+    assert.equal(doc.getElementById('manual-pkg-input').value, '');
+
+    // Even if apps query fails on reset-config, reconcileAppsWithStatus keeps system switches aligned with status
+    failApps = true;
+    doc.getElementById('btn-reset-config').click();
+    doc.getElementById('btn-reset-config').click();
+    await new Promise(r => setTimeout(r, 25));
+    const afterReset = reconcileAppsWithStatus(appsData, statusData);
+    const sysAfter = afterReset.find(a => a.pkg === 'com.vendor.sysbloat');
+    assert.equal(sysAfter.target, false);
+
+    ctrl.destroy();
+  } finally {
+    if (prevKsu === undefined) delete globalThis.ksu;
+    else globalThis.ksu = prevKsu;
+  }
 });
 
 test('disabled/stopped daemon guards, visibilitychange resync, and matchMedia theme updates work cleanly', async () => {
