@@ -19,14 +19,14 @@
 
 | 输入 / 用户操作场景 | 涉及模块与边界校验 | 系统执行与界面状态变化 | 异常或受限回退行为 |
 | --- | --- | --- | --- |
-| 处于 `MODE=whitelist` 且 `ALLOW_SYSTEM_APPS=true`，在 WebUI 切换非核心系统应用开关 | `app.mjs` (`resolveAppRowState`) + `control.sh` (`list-toggle blacklist`) | 开关自动路由至 `blacklist.txt` 操作并显示“黑名单强停”徽章，可正常增删系统应用 | 若 `ALLOW_SYSTEM_APPS=false`，该未加黑系统应用开关保持禁用并提示受系统默认保护 |
+| 处于 `MODE=whitelist` 且 `ALLOW_SYSTEM_APPS=true`，在 WebUI 开启开关或切换非核心系统应用 | `app.mjs` (`resolveAppRowState`, `setShowSystemApps`) + `control.sh` (`list-toggle blacklist`) | 快捷或策略开关开启系统强停后自动展开隐藏的系统应用，系统应用卡片自动路由至 `blacklist.txt` 并显示“黑名单 / 划卡强停”标签 | 若 `ALLOW_SYSTEM_APPS=false`，该未加黑系统应用开关保持禁用；默认 `showSystemApps=false` 隐藏系统应用，可随时通过顶部“系统应用”或选项菜单显隐 |
 | 在 `whitelist` 下尝试手动添加 `com.android.systemui` 或当前桌面 | `api.mjs` (`isCoreProtectedPackage`) + `control.sh` (`sr_is_core_protected`) | 前端直接拒绝提交；若直接调后端 `list-add`/`list-toggle` 加名单同样返回失败 JSON | 若该包此前已误入配置文件（`checked && locked`），界面与后端仍允许执行 `list-remove` 移出清理 |
 | 用户在 WebUI 连续快速点击开关，同时 15s 自动轮询或 400+ 应用标签加载触发 | `api.mjs` (`createApiClient` FIFO `queueTail`) + `app.mjs` (`state.busy` / `appsLoading`) | 请求按先进先出顺序串行等待前一条 `executor` 结算或超时后继续，防止 `control.sh` 冲突 | 当前端遇到 16 秒响应超时，提示超时错误并安全复位输入框/二次确认状态而不静默吞错 |
-| 宿主设备安装 450+ 个应用且系统内置 600+ 包导致列表过长 | `control.sh` (`emit_apps` 纯 Shell 零子进程 `case`) + `app.mjs` 分页与 `enrichAppLabels` 分片 | `control.sh` 免 `sed`/`tr` 派生快速吐出 JSON，前端每次展示 200 项并提供“加载更多”与异步标签填充 | 若包信息接口不可用（例如浏览器桌面预览或部分宿主版本），自动降级显示原始包名 |
+| 宿主设备安装 450+ 个应用且系统内置 600+ 包导致列表过长 | `control.sh` (`emit_apps` 纯 Shell 零子进程 `case`) + `app.mjs` 卡片分页与 `enrichAppMeta` 分片 | `control.sh` 免 `sed`/`tr` 派生快速吐出 JSON，默认隐藏系统应用，每次展示 200 张 APP 卡片并提供“加载更多”、选项排序、异步图标（`ksu://icon/`）与元信息填充 | 若包信息或图标接口不可用（例如浏览器桌面预览或部分宿主版本），自动降级显示包名与色调首字母图标 |
 
 ## 边界说明与本地验证
 
-- WebUI 端 `module/webroot/index.html` 保留 `style-src 'self' 'unsafe-inline'` CSP 策略，用于兼容 KernelSU / APatch / MMRL 宿主动态注入 Monet 颜色或安全区变量；[module/webroot/style.css](../../module/webroot/style.css) 为 Android 10–12（WebView `< 111`）提供了不依赖 `color-mix()` 的预先色值回退。
+- WebUI 端 `module/webroot/index.html` 保留 `style-src 'self' 'unsafe-inline'` CSP 策略，用于兼容 KernelSU / APatch / MMRL 宿主动态注入 Monet 颜色或安全区变量，并将 `img-src` 扩展至 `ksu:` 以加载宿主 WebView 拦截提供的前端应用图标；首页快捷配置卡片（`#quick-config-card`）与策略设置页签共用 `.mode-seg-btn`、`.chip-btn[data-delay]` 与 `.config-switch` 双向状态同步；[module/webroot/style.css](../../module/webroot/style.css) 为 Android 10–12（WebView `< 111`）提供了不依赖 `color-mix()` 的预先色值回退。
 - 本页所述脚本并发锁、450 包规模性能、WebUI 白名单/黑名单路由与 FIFO 请求队列可通过以下两项宿主测试验证：
 
 ```sh

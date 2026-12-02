@@ -44,8 +44,7 @@ A lightweight, zero-polling Android root module (**Magisk / KernelSU / APatch**,
 ## WebUI Console
 
 Bundled Material Design 3 + KernelSU Monet WebUI (`module/webroot/`) works across KernelSU, KSU Next, APatch, and MMRL:
-- Manage `whitelist.txt` in `whitelist` mode and `blacklist.txt` in `blacklist` mode—plus direct `blacklist.txt` management for non-protected system apps when `ALLOW_SYSTEM_APPS=true`.
-- Progressive pagination (`+200` items), async chunked app label resolution, serialized FIFO root bridge queue (`api.mjs`), recent force-stop/skip history, searchable `512KB`-capped logs, and live hot-reloaded settings.
+- **Direct Quick-Config & APP Card Range Picker**: Adjust `MODE` (`whitelist` / `blacklist`), `DELAY_MS`, audio protection, and `ALLOW_SYSTEM_APPS` directly above the app picker (synced with the Policy tab); browse segmented MD3 APP cards with app icons (`ksu://icon/` + tonal monogram fallback), compact version/UID/status tags, default-hidden system apps with one-tap Show/Hide toggle, an overflow menu for sorting/reversing/manual package entry, and progressive `+200` pagination.
 
 ---
 

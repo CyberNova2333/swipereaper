@@ -57,9 +57,9 @@
 
 | 重要代码 | 功能 | 关键符号 | 调用方 / 使用方 |
 | --- | --- | --- | --- |
-| `module/webroot/api.mjs` | FIFO 串行命令桥、输入白名单校验、响应校验与标签分片加载 | `buildCommand`, `createApiClient`, `validateStatus`, `enrichAppLabels` | 被 `app.mjs` 导入并被 `tests/webui.test.mjs` 测试 |
-| `module/webroot/app.mjs` | 三页签状态机、Monet 极性探测、名单路由、分页与差异渲染 | `mountApp`, `reconcileAppsWithStatus`, `resolveAppRowState`, `filterApps` | 由 `index.html` 加载运行 |
-| `module/webroot/index.html` | 三页签控制台页面结构与严格 CSP 声明 | `panel-apps`, `panel-logs`, `panel-policy` | 宿主 WebUI 容器入口 |
+| `module/webroot/api.mjs` | FIFO 串行命令桥、输入白名单校验、响应校验与元信息/图标解析 | `buildCommand`, `createApiClient`, `validateStatus`, `enrichAppMeta`, `getAppIconUrl` | 被 `app.mjs` 导入并被 `tests/webui.test.mjs` 测试 |
+| `module/webroot/app.mjs` | 三页签与快捷配置同步、Monet 极性探测、APP 卡片分页与系统显隐过滤 | `mountApp`, `reconcileAppsWithStatus`, `resolveAppRowState`, `filterApps` | 由 `index.html` 加载运行 |
+| `module/webroot/index.html` | 三页签控制台页面结构、快捷配置卡与严格 CSP 声明（含 `ksu:` 图标） | `panel-apps`, `quick-config-card`, `apps-options-menu`, `panel-policy` | 宿主 WebUI 容器入口 |
 | `module/webroot/style.css` | MD3 色彩变量、Monet 兼容与 pre-`color-mix()` 回退样式 | `data-theme`, `data-monet` | 由 `index.html` 引入 |
 
 最近测试入口：`node --test tests/webui.test.mjs`。
