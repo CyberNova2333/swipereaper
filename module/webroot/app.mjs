@@ -1,6 +1,7 @@
 import {
   call as defaultCall,
-  enrichAppLabels,
+  enrichAppMeta,
+  getAppIconUrl,
   isCoreProtectedPackage,
   isValidPackageName,
 } from './api.mjs';
@@ -9,7 +10,9 @@ const LOG_ALERT_RE = /(error|fail|failed|timeout|warn|警告|失败|异常|超�
 const LOG_ERROR_RE = /(error|fail|failed|失败|异常)/i;
 const LOG_WARN_RE = /(warn|timeout|reconnect|警告|超时|重连)/i;
 const THEME_STORAGE_KEY = 'swipereaper_ui_theme';
+const SHOW_SYSTEM_STORAGE_KEY = 'swipereaper_show_system_apps';
 const VALID_THEME_PREFS = new Set(['auto', 'light', 'dark']);
+const VALID_SORT_MODES = new Set(['selected', 'name', 'pkg']);
 const PAGE_SIZE = 200;
 
 function hslToRgb(h, s, l) {
@@ -216,27 +219,42 @@ function isAppCheckedForFilter(app, listKey) {
   return Boolean(app.blacklisted);
 }
 
-export function filterApps(apps, query = '', filterMode = 'all', listKey = 'whitelist', labels = new Map()) {
+export function filterApps(apps, query = '', filterMode = 'all', listKey = 'whitelist', labels = new Map(), options = {}) {
   const needle = String(query || '').trim().toLowerCase();
+  const showSystemApps = options.showSystemApps !== undefined ? Boolean(options.showSystemApps) : true;
+  const sortBy = VALID_SORT_MODES.has(options.sortBy) ? options.sortBy : 'selected';
+  const reverseOrder = Boolean(options.reverseOrder);
   const list = Array.isArray(apps) ? apps : [];
+  const labelFor = app => (labels instanceof Map ? labels.get(app.pkg) : '') || '';
+
   const out = list.filter(app => {
+    if (!showSystemApps && filterMode !== 'system' && !app.thirdParty) return false;
     const checked = isAppCheckedForFilter(app, listKey);
     if (filterMode === 'checked' && !checked) return false;
+    if (filterMode === 'target' && !app.target) return false;
     if (filterMode === 'thirdParty' && !app.thirdParty) return false;
     if (filterMode === 'system' && app.thirdParty) return false;
     if (needle) {
-      const label = (labels.get(app.pkg) || '').toLowerCase();
+      const label = labelFor(app).toLowerCase();
       if (!app.pkg.toLowerCase().includes(needle) && !label.includes(needle)) return false;
     }
     return true;
   });
 
+  const dir = reverseOrder ? -1 : 1;
   out.sort((a, b) => {
-    const aChecked = isAppCheckedForFilter(a, listKey);
-    const bChecked = isAppCheckedForFilter(b, listKey);
-    if (aChecked !== bChecked) return aChecked ? -1 : 1;
-    if (a.thirdParty !== b.thirdParty) return a.thirdParty ? -1 : 1;
-    return a.pkg < b.pkg ? -1 : a.pkg > b.pkg ? 1 : 0;
+    if (sortBy === 'selected') {
+      const aChecked = isAppCheckedForFilter(a, listKey);
+      const bChecked = isAppCheckedForFilter(b, listKey);
+      if (aChecked !== bChecked) return dir * (aChecked ? -1 : 1);
+      if (a.thirdParty !== b.thirdParty) return dir * (a.thirdParty ? -1 : 1);
+    }
+    if (sortBy === 'name') {
+      const la = (labelFor(a) || a.pkg).toLowerCase();
+      const lb = (labelFor(b) || b.pkg).toLowerCase();
+      if (la !== lb) return dir * la.localeCompare(lb);
+    }
+    return dir * (a.pkg < b.pkg ? -1 : a.pkg > b.pkg ? 1 : 0);
   });
   return out;
 }
@@ -350,6 +368,28 @@ function createPill(doc, text, tone = 'neutral') {
   return createEl(doc, 'span', `pill pill-${tone}`, text);
 }
 
+function createAppTag(doc, text, tone = 'neutral') {
+  return createEl(doc, 'span', `app-tag app-tag-${tone}`, text);
+}
+
+function getPackageToneIndex(pkg) {
+  let hash = 0;
+  for (let i = 0; i < pkg.length; i += 1) {
+    hash = (hash * 31 + pkg.charCodeAt(i)) >>> 0;
+  }
+  return hash % 6;
+}
+
+function getAppMonogram(label, pkg) {
+  const source = label && label !== pkg ? label.trim() : (pkg.split('.').pop() || pkg).trim();
+  if (!source) return 'AP';
+  if (/[^\x00-\x7f]/.test(source[0])) {
+    return source[0];
+  }
+  const letters = source.replace(/[^A-Za-z0-9]/g, '');
+  return (letters.slice(0, 2) || source.slice(0, 2)).toUpperCase();
+}
+
 async function copyText(doc, text) {
   if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
     await navigator.clipboard.writeText(text);
@@ -370,6 +410,19 @@ async function copyText(doc, text) {
 export function mountApp(doc, apiCall = defaultCall, options = {}) {
   const autoPollMs = Number.isFinite(options.autoPollMs) ? options.autoPollMs : 15000;
   const nowFn = options.nowSec || (() => Math.floor(Date.now() / 1000));
+
+  const configSwitchMap = new Map();
+  const registerConfigSwitch = (btn, fallbackKey) => {
+    if (!btn) return;
+    const key = btn.dataset?.configKey || fallbackKey;
+    if (key && !configSwitchMap.has(btn)) configSwitchMap.set(btn, key);
+  };
+  for (const btn of doc.querySelectorAll('.config-switch')) registerConfigSwitch(btn);
+  registerConfigSwitch(doc.getElementById('quick-switch-skip-audio'), 'SKIP_ACTIVE_AUDIO');
+  registerConfigSwitch(doc.getElementById('quick-switch-allow-system'), 'ALLOW_SYSTEM_APPS');
+  registerConfigSwitch(doc.getElementById('switch-skip-audio'), 'SKIP_ACTIVE_AUDIO');
+  registerConfigSwitch(doc.getElementById('switch-allow-system'), 'ALLOW_SYSTEM_APPS');
+  registerConfigSwitch(doc.getElementById('switch-purge-uninstall'), 'PURGE_ON_UNINSTALL');
 
   const els = {
     connectionPill: doc.getElementById('connection-pill'),
@@ -392,11 +445,29 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     listCount: doc.getElementById('list-count'),
     activeModeFoot: doc.getElementById('active-mode-foot'),
     updatedAt: doc.getElementById('updated-at'),
+    quickConfigSummary: doc.getElementById('quick-config-summary'),
+    toggleQuickConfig: doc.getElementById('toggle-quick-config'),
+    quickConfigBody: doc.getElementById('quick-config-body'),
+    quickDelayForm: doc.getElementById('quick-delay-form'),
+    quickDelayInput: doc.getElementById('quick-delay-input'),
+    quickSaveDelay: doc.getElementById('quick-save-delay'),
     appsListTitle: doc.getElementById('apps-list-title'),
     appsModeHint: doc.getElementById('apps-mode-hint'),
+    toggleShowSystem: doc.getElementById('toggle-show-system'),
+    btnAppsMenu: doc.getElementById('btn-apps-menu'),
+    appsOptionsMenu: doc.getElementById('apps-options-menu'),
+    sortOptionBtns: Array.from(doc.querySelectorAll('[data-sort-option]')),
+    menuShowSystem: doc.getElementById('menu-show-system'),
+    menuReverseOrder: doc.getElementById('menu-reverse-order'),
+    menuToggleManual: doc.getElementById('menu-toggle-manual'),
     reloadAppsBtn: doc.getElementById('reload-apps'),
     appSearch: doc.getElementById('app-search'),
+    appSearchClear: doc.getElementById('app-search-clear'),
     appFilterChips: Array.from(doc.querySelectorAll('.app-filter-chip')),
+    appsScopeBar: doc.getElementById('apps-scope-bar'),
+    appsScopeText: doc.getElementById('apps-scope-text'),
+    btnRevealSystem: doc.getElementById('btn-reveal-system'),
+    manualPkgWrap: doc.getElementById('manual-pkg-wrap'),
     manualPkgForm: doc.getElementById('manual-pkg-form'),
     manualPkgList: doc.getElementById('manual-pkg-list'),
     manualPkgInput: doc.getElementById('manual-pkg-input'),
@@ -417,6 +488,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     delayInput: doc.getElementById('delay-input'),
     saveDelayBtn: doc.getElementById('save-delay'),
     delayPresetBtns: Array.from(doc.querySelectorAll('.chip-btn[data-delay]')),
+    configSwitchEntries: Array.from(configSwitchMap.entries()),
     switchSkipAudio: doc.getElementById('switch-skip-audio'),
     switchAllowSystem: doc.getElementById('switch-allow-system'),
     switchPurgeUninstall: doc.getElementById('switch-purge-uninstall'),
@@ -436,7 +508,15 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     status: null,
     appsData: null,
     appLabels: new Map(),
+    appMeta: new Map(),
     appFilter: 'all',
+    showSystemApps: typeof options.showSystemApps === 'boolean' ? options.showSystemApps : false,
+    hasExplicitShowSystemOpt: typeof options.showSystemApps === 'boolean',
+    appSortBy: 'selected',
+    appReverseOrder: false,
+    quickConfigExpanded: true,
+    manualPkgOpen: false,
+    menuOpen: false,
     appsPageLimit: PAGE_SIZE,
     busy: false,
     syncing: false,
@@ -463,6 +543,69 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
   let logSearchTimer = null;
   let labelAbortController = null;
   let destroyed = false;
+
+  function loadShowSystemPref() {
+    if (state.hasExplicitShowSystemOpt) return;
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        const stored = window.localStorage.getItem(SHOW_SYSTEM_STORAGE_KEY);
+        if (stored === '1' || stored === 'true') state.showSystemApps = true;
+        else if (stored === '0' || stored === 'false') state.showSystemApps = false;
+      }
+    } catch {
+      // Ignore storage failures.
+    }
+  }
+
+  function saveShowSystemPref(next) {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(SHOW_SYSTEM_STORAGE_KEY, next ? '1' : '0');
+      }
+    } catch {
+      // Ignore storage failures.
+    }
+  }
+
+  function syncToolbarOptionsUi() {
+    if (els.toggleShowSystem) {
+      els.toggleShowSystem.classList.toggle('is-active', state.showSystemApps);
+      els.toggleShowSystem.setAttribute('aria-pressed', state.showSystemApps ? 'true' : 'false');
+    }
+    if (els.menuShowSystem) {
+      els.menuShowSystem.classList.toggle('is-selected', state.showSystemApps);
+      els.menuShowSystem.setAttribute('aria-checked', state.showSystemApps ? 'true' : 'false');
+    }
+    if (els.menuReverseOrder) {
+      els.menuReverseOrder.classList.toggle('is-selected', state.appReverseOrder);
+      els.menuReverseOrder.setAttribute('aria-checked', state.appReverseOrder ? 'true' : 'false');
+    }
+    for (const btn of els.sortOptionBtns) {
+      const selected = btn.dataset?.sortOption === state.appSortBy;
+      btn.classList.toggle('is-selected', selected);
+      btn.setAttribute('aria-checked', selected ? 'true' : 'false');
+    }
+    if (els.appSearchClear) {
+      els.appSearchClear.hidden = !els.appSearch.value;
+    }
+  }
+
+  function setMenuOpen(open) {
+    state.menuOpen = Boolean(open);
+    if (els.appsOptionsMenu) els.appsOptionsMenu.hidden = !state.menuOpen;
+    if (els.btnAppsMenu) els.btnAppsMenu.setAttribute('aria-expanded', state.menuOpen ? 'true' : 'false');
+  }
+
+  function setShowSystemApps(next, { announce = false } = {}) {
+    state.showSystemApps = Boolean(next);
+    state.appsPageLimit = PAGE_SIZE;
+    saveShowSystemPref(state.showSystemApps);
+    syncToolbarOptionsUi();
+    renderApps(true);
+    if (announce) {
+      showToast(state.showSystemApps ? '已显示系统应用' : '已隐藏系统应用');
+    }
+  }
 
   function loadThemePref() {
     try {
@@ -586,14 +729,18 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     els.manualPkgInput.disabled = !ready || locked;
     els.manualPkgAdd.disabled = !ready || locked;
     els.clearLogsBtn.disabled = !ready || locked;
+    if (els.quickDelayInput) els.quickDelayInput.disabled = !ready || locked;
+    if (els.quickSaveDelay) els.quickSaveDelay.disabled = !ready || locked;
+    if (els.toggleShowSystem) els.toggleShowSystem.disabled = !ready || locked;
+    if (els.btnAppsMenu) els.btnAppsMenu.disabled = !ready || locked;
+    if (els.menuShowSystem) els.menuShowSystem.disabled = !ready || locked;
+    if (els.menuReverseOrder) els.menuReverseOrder.disabled = !ready || locked;
     els.delayInput.disabled = !ready || locked;
     els.saveDelayBtn.disabled = !ready || locked;
     for (const c of els.delayPresetBtns) c.disabled = !ready || locked;
     for (const b of els.modeSegBtns) b.disabled = !ready || locked;
     for (const c of els.logLevelChips) c.disabled = !ready || locked;
-    els.switchSkipAudio.disabled = !ready || locked;
-    els.switchAllowSystem.disabled = !ready || locked;
-    els.switchPurgeUninstall.disabled = !ready || locked;
+    for (const [btn] of els.configSwitchEntries) btn.disabled = !ready || locked;
     els.btnRestartDaemon.disabled = !ready || locked || disabled;
     els.btnResetConfig.disabled = !ready || locked;
 
@@ -672,12 +819,12 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     els.activeModeFoot.textContent = `模式: ${isWhitelist ? '白名单放行' : '黑名单强停'}${fgLabel}`;
     els.updatedAt.textContent = state.lastSyncSec > 0 ? `同步于 ${formatClock(state.lastSyncSec)}` : '已同步';
 
-    els.appsListTitle.textContent = isWhitelist ? '应用白名单管理' : '应用黑名单管理';
+    els.appsListTitle.textContent = isWhitelist ? '白名单豁免范围' : '黑名单强停范围';
     els.appsModeHint.textContent = isWhitelist
       ? config.allowSystemApps
-        ? '白名单模式：第三方应用勾选加入白名单保护；非核心系统应用可勾选加入黑名单允许划卡强停。'
-        : '白名单模式：勾选保护的应用划卡时跳过，其余第三方应用将在划卡后自动强停。'
-      : '黑名单模式：仅勾选列入黑名单的应用会在划卡后被强停，未勾选应用全部保留。';
+        ? '白名单模式：勾选保护第三方应用；非核心系统应用可勾选加入黑名单强停。'
+        : '白名单模式：开启开关的应用划卡放行，其余第三方应用划卡后自动强停。'
+      : '黑名单模式：仅勾选加入黑名单的应用会在划卡后被强停，其余应用保留。';
 
     if (els.manualPkgList && state.lastSyncedMode !== config.mode) {
       els.manualPkgList.value = config.mode;
@@ -687,6 +834,12 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
 
   function renderPolicy(data) {
     const { daemon, config } = data;
+    if (els.quickConfigSummary) {
+      const modeText = config.mode === 'whitelist' ? '白名单' : '黑名单';
+      const audioText = config.skipActiveAudio ? '音频豁免' : '不跳过音频';
+      const sysText = config.allowSystemApps ? ' · 允许强停系统' : '';
+      els.quickConfigSummary.textContent = `${modeText} · ${config.delayMs}ms · ${audioText}${sysText}`;
+    }
     for (const b of els.modeSegBtns) {
       const active = b.dataset.modeOption === config.mode;
       b.classList.toggle('is-active', active);
@@ -695,14 +848,22 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     if (doc.activeElement !== els.delayInput) {
       els.delayInput.value = String(config.delayMs);
     }
+    if (els.quickDelayInput && doc.activeElement !== els.quickDelayInput) {
+      els.quickDelayInput.value = String(config.delayMs);
+    }
     for (const c of els.delayPresetBtns) {
       const active = Number(c.dataset.delay) === config.delayMs;
       c.classList.toggle('is-active', active);
       c.setAttribute('aria-pressed', active ? 'true' : 'false');
     }
-    els.switchSkipAudio.setAttribute('aria-checked', config.skipActiveAudio ? 'true' : 'false');
-    els.switchAllowSystem.setAttribute('aria-checked', config.allowSystemApps ? 'true' : 'false');
-    els.switchPurgeUninstall.setAttribute('aria-checked', config.purgeOnUninstall ? 'true' : 'false');
+    const switchValues = {
+      SKIP_ACTIVE_AUDIO: Boolean(config.skipActiveAudio),
+      ALLOW_SYSTEM_APPS: Boolean(config.allowSystemApps),
+      PURGE_ON_UNINSTALL: Boolean(config.purgeOnUninstall),
+    };
+    for (const [btn, key] of els.configSwitchEntries) {
+      btn.setAttribute('aria-checked', switchValues[key] ? 'true' : 'false');
+    }
     for (const c of els.logLevelChips) {
       const active = c.dataset.logLevel === config.logLevel;
       c.classList.toggle('is-active', active);
@@ -764,6 +925,15 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     const mode = state.status?.config?.mode || 'whitelist';
     const allowSys = Boolean(state.status?.config?.allowSystemApps);
     const reconciled = reconcileAppsWithStatus(state.appsData, state.status);
+    const totalSystemCount = reconciled.filter(a => !a.thirdParty).length;
+
+    if (els.appsScopeBar) {
+      const hiddenSysActive = !state.showSystemApps && totalSystemCount > 0;
+      els.appsScopeBar.hidden = !hiddenSysActive;
+      if (els.appsScopeText && hiddenSysActive) {
+        els.appsScopeText.textContent = `当前已隐藏 ${totalSystemCount} 个系统应用`;
+      }
+    }
 
     if (!state.appsData?.apps && reconciled.length === 0) {
       state.lastAppsSig = '';
@@ -774,81 +944,133 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     }
 
     els.appsList.setAttribute('aria-busy', 'false');
-    const visible = filterApps(reconciled, els.appSearch.value, state.appFilter, mode, state.appLabels);
+    const visible = filterApps(reconciled, els.appSearch.value, state.appFilter, mode, state.appLabels, {
+      showSystemApps: state.showSystemApps,
+      sortBy: state.appSortBy,
+      reverseOrder: state.appReverseOrder,
+    });
     const limit = visible.slice(0, state.appsPageLimit);
 
     const appsSig = JSON.stringify([
       mode,
       allowSys,
+      state.showSystemApps,
+      state.appSortBy,
+      state.appReverseOrder,
       state.appFilter,
       els.appSearch.value,
       state.appsPageLimit,
       visible.length,
-      limit.map(a => [
-        a.pkg,
-        a.thirdParty,
-        a.whitelisted,
-        a.blacklisted,
-        a.coreProtected,
-        a.defaultLauncher,
-        a.activeIme,
-        state.appLabels.get(a.pkg) || '',
-      ]),
+      limit.map(a => {
+        const meta = state.appMeta.get(a.pkg);
+        return [
+          a.pkg,
+          a.thirdParty,
+          a.whitelisted,
+          a.blacklisted,
+          a.coreProtected,
+          a.defaultLauncher,
+          a.activeIme,
+          state.appLabels.get(a.pkg) || '',
+          meta?.versionName || '',
+          meta?.uid ?? '',
+        ];
+      }),
     ]);
     if (!force && appsSig === state.lastAppsSig) return;
     state.lastAppsSig = appsSig;
 
     if (visible.length === 0) {
-      els.appsList.replaceChildren(createEl(doc, 'div', 'card empty-state', '当前筛选条件下没有匹配的应用。'));
+      const emptyMsg = !state.showSystemApps && totalSystemCount > 0
+        ? '当前筛选下没有匹配的应用（可尝试开启“系统应用”查看更多）。'
+        : '当前筛选条件下没有匹配的应用。';
+      els.appsList.replaceChildren(createEl(doc, 'div', 'card empty-state', emptyMsg));
       renderAppsPagination(0, 0);
       return;
     }
 
     const lockedUi = isUiLocked();
+    const canLoadKsuIcons = typeof globalThis.ksu !== 'undefined';
     const frag = doc.createDocumentFragment();
     for (const app of limit) {
       const rowState = resolveAppRowState(app, mode, allowSys, lockedUi);
       const { locked, listKey, checked, actionMode, switchDisabled, ariaLabel } = rowState;
-      const row = createEl(doc, 'article', `pkg-row${checked ? ' is-enabled' : ''}`);
-      const main = createEl(doc, 'div', 'pkg-main');
+      const meta = state.appMeta.get(app.pkg);
+      const label = meta?.label || state.appLabels.get(app.pkg) || app.pkg;
 
-      const label = state.appLabels.get(app.pkg) || app.pkg;
+      const cardClasses = ['pkg-row', 'app-card'];
+      if (checked) cardClasses.push('is-enabled');
+      if (locked) cardClasses.push('is-locked');
+      const row = createEl(doc, 'article', cardClasses.join(' '));
+      row.dataset.pkg = app.pkg;
+
+      const iconWrap = createEl(doc, 'div', 'app-icon-wrap');
+      iconWrap.appendChild(
+        createEl(doc, 'span', `app-icon-fallback icon-tone-${getPackageToneIndex(app.pkg)}`, getAppMonogram(label, app.pkg)),
+      );
+      if (canLoadKsuIcons) {
+        const iconUrl = getAppIconUrl(app.pkg);
+        if (iconUrl) {
+          const img = createEl(doc, 'img', 'app-icon-img');
+          img.alt = '';
+          img.loading = 'lazy';
+          img.decoding = 'async';
+          img.src = iconUrl;
+          img.addEventListener('load', () => img.classList.add('is-loaded'));
+          img.addEventListener('error', () => { img.hidden = true; });
+          iconWrap.appendChild(img);
+        }
+      }
+      row.appendChild(iconWrap);
+
+      const main = createEl(doc, 'div', 'pkg-main');
       const titleLine = createEl(doc, 'div', 'pkg-title-line');
       titleLine.appendChild(createEl(doc, 'span', 'pkg-title', label));
-      if (label !== app.pkg) {
-        titleLine.appendChild(createEl(doc, 'span', 'pkg-id', app.pkg));
+      if (meta?.versionName) {
+        titleLine.appendChild(createEl(doc, 'span', 'app-ver', `v${meta.versionName}`));
       }
       main.appendChild(titleLine);
+      if (label !== app.pkg) {
+        main.appendChild(createEl(doc, 'div', 'pkg-id', app.pkg));
+      }
 
       const badges = createEl(doc, 'div', 'pkg-badges');
-      badges.appendChild(createPill(doc, app.thirdParty ? '第三方' : '系统应用', 'neutral'));
-      if (app.coreProtected) badges.appendChild(createPill(doc, '核心保护', 'ok'));
-      if (app.defaultLauncher) badges.appendChild(createPill(doc, '默认桌面', 'ok'));
-      if (app.activeIme) badges.appendChild(createPill(doc, '输入法', 'ok'));
+      badges.appendChild(createAppTag(doc, app.thirdParty ? '第三方' : '系统', app.thirdParty ? 'secondary' : 'neutral'));
+      if (meta?.uid !== null && meta?.uid !== undefined) {
+        badges.appendChild(createAppTag(doc, `UID ${meta.uid}`, 'neutral'));
+      }
+      if (app.coreProtected) badges.appendChild(createAppTag(doc, '核心保护', 'ok'));
+      if (app.defaultLauncher) badges.appendChild(createAppTag(doc, '默认桌面', 'ok'));
+      if (app.activeIme) badges.appendChild(createAppTag(doc, '输入法', 'ok'));
+
       if (locked) {
         if (checked) {
-          badges.appendChild(createPill(doc, '已列入名单(可点击移出)', 'warn'));
+          badges.appendChild(createAppTag(doc, '已列入名单(可点击移出)', 'warn'));
         }
       } else if (mode === 'whitelist') {
         if (app.whitelisted && !app.thirdParty && app.blacklisted) {
-          badges.appendChild(createPill(doc, '白名单优先放行', 'ok'));
+          badges.appendChild(createAppTag(doc, '白名单', 'primary'));
+          badges.appendChild(createAppTag(doc, '优先放行', 'ok'));
         } else if (app.whitelisted) {
-          badges.appendChild(createPill(doc, '白名单放行', 'ok'));
+          badges.appendChild(createAppTag(doc, '白名单', 'primary'));
+          badges.appendChild(createAppTag(doc, '划卡放行', 'ok'));
         } else if (app.thirdParty) {
-          badges.appendChild(createPill(doc, '划卡强停', 'warn'));
+          badges.appendChild(createAppTag(doc, '划卡强停', 'warn'));
         } else if (app.blacklisted && allowSys) {
-          badges.appendChild(createPill(doc, '黑名单强停', 'warn'));
+          badges.appendChild(createAppTag(doc, '黑名单', 'tertiary'));
+          badges.appendChild(createAppTag(doc, '划卡强停', 'warn'));
         } else if (app.blacklisted) {
-          badges.appendChild(createPill(doc, '黑名单(需开启系统强停)', 'neutral'));
+          badges.appendChild(createAppTag(doc, '黑名单(需开启系统强停)', 'neutral'));
         } else {
-          badges.appendChild(createPill(doc, allowSys ? '系统默认保护' : '系统保护(需开启系统强停)', 'neutral'));
+          badges.appendChild(createAppTag(doc, allowSys ? '系统保护' : '需开启系统强停', 'neutral'));
         }
       } else if (app.blacklisted && (app.thirdParty || allowSys)) {
-        badges.appendChild(createPill(doc, '黑名单强停', 'warn'));
+        badges.appendChild(createAppTag(doc, '黑名单', 'tertiary'));
+        badges.appendChild(createAppTag(doc, '划卡强停', 'warn'));
       } else if (app.blacklisted) {
-        badges.appendChild(createPill(doc, '需开启系统强停', 'neutral'));
+        badges.appendChild(createAppTag(doc, '需开启系统强停', 'neutral'));
       } else {
-        badges.appendChild(createPill(doc, '不强停', 'neutral'));
+        badges.appendChild(createAppTag(doc, '保留后台', 'neutral'));
       }
       main.appendChild(badges);
 
@@ -860,6 +1082,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
       sw.dataset.pkg = app.pkg;
       sw.dataset.listKey = listKey;
       sw.dataset.actionMode = actionMode;
+      sw.dataset.lockedReason = locked ? 'protected' : (!app.thirdParty && mode === 'whitelist' && !allowSys && !checked ? 'system-off' : '');
       sw.dataset.lockedDisabled = (locked ? !checked : (!app.thirdParty && mode === 'whitelist' && !allowSys && !checked)) ? '1' : '0';
       sw.disabled = switchDisabled;
 
@@ -950,16 +1173,19 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     labelAbortController = ctrl;
     const signal = ctrl.signal || ctrl;
 
-    // Prioritize third-party packages first so visible rows resolve labels immediately.
+    // Prioritize third-party packages first so visible cards resolve icons/labels immediately.
     const sorted = [...appsList].sort((a, b) => (a.thirdParty === b.thirdParty ? 0 : a.thirdParty ? -1 : 1));
     const pkgNames = sorted.map(a => a.pkg);
 
-    void enrichAppLabels(pkgNames, {
-      existingLabels: state.appLabels,
+    void enrichAppMeta(pkgNames, {
+      existingMeta: state.appMeta,
       signal,
-      onBatch(batchMap) {
+      onBatch(batchMeta) {
         if (destroyed || signal.aborted) return;
-        for (const [k, v] of batchMap.entries()) state.appLabels.set(k, v);
+        for (const [k, meta] of batchMeta.entries()) {
+          state.appMeta.set(k, meta);
+          if (meta.label) state.appLabels.set(k, meta.label);
+        }
         renderApps();
         if (state.status) renderHistoryAndLogs(state.status);
       },
@@ -1092,15 +1318,80 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
   }
 
   els.refreshBtn.addEventListener('click', () => syncStatus({ withApps: true }));
-  els.reloadAppsBtn.addEventListener('click', () => loadAppsList({ silent: false }));
+  els.reloadAppsBtn.addEventListener('click', () => {
+    setMenuOpen(false);
+    loadAppsList({ silent: false });
+  });
   els.btnStart.addEventListener('click', () => runAction(() => apiCall('start-daemon'), '守护进程已启动'));
   els.btnPause.addEventListener('click', () =>
     runAction(() => apiCall('toggle-pause'), res => res?.message || '已切换监听状态'),
   );
   els.btnRestartDaemon.addEventListener('click', () => runAction(() => apiCall('restart-daemon'), '守护进程已重启'));
 
+  if (els.toggleQuickConfig && els.quickConfigBody) {
+    els.toggleQuickConfig.addEventListener('click', () => {
+      state.quickConfigExpanded = !state.quickConfigExpanded;
+      els.quickConfigBody.hidden = !state.quickConfigExpanded;
+      els.toggleQuickConfig.setAttribute('aria-expanded', state.quickConfigExpanded ? 'true' : 'false');
+      els.toggleQuickConfig.textContent = state.quickConfigExpanded ? '收起' : '展开';
+    });
+  }
+
+  if (els.toggleShowSystem) {
+    els.toggleShowSystem.addEventListener('click', () => {
+      if (!state.status || isUiLocked()) return;
+      setShowSystemApps(!state.showSystemApps, { announce: true });
+    });
+  }
+  if (els.btnRevealSystem) {
+    els.btnRevealSystem.addEventListener('click', () => {
+      if (!state.status || isUiLocked()) return;
+      setShowSystemApps(true, { announce: true });
+    });
+  }
+  if (els.menuShowSystem) {
+    els.menuShowSystem.addEventListener('click', () => {
+      if (!state.status || isUiLocked()) return;
+      setShowSystemApps(!state.showSystemApps, { announce: true });
+    });
+  }
+  if (els.menuReverseOrder) {
+    els.menuReverseOrder.addEventListener('click', () => {
+      state.appReverseOrder = !state.appReverseOrder;
+      state.appsPageLimit = PAGE_SIZE;
+      syncToolbarOptionsUi();
+      renderApps(true);
+    });
+  }
+  for (const btn of els.sortOptionBtns) {
+    btn.addEventListener('click', () => {
+      const opt = btn.dataset?.sortOption;
+      if (!VALID_SORT_MODES.has(opt)) return;
+      state.appSortBy = opt;
+      state.appsPageLimit = PAGE_SIZE;
+      syncToolbarOptionsUi();
+      renderApps(true);
+    });
+  }
+  if (els.menuToggleManual && els.manualPkgWrap) {
+    els.menuToggleManual.addEventListener('click', () => {
+      state.manualPkgOpen = !state.manualPkgOpen;
+      els.manualPkgWrap.hidden = !state.manualPkgOpen;
+      els.menuToggleManual.setAttribute('aria-expanded', state.manualPkgOpen ? 'true' : 'false');
+      setMenuOpen(false);
+    });
+  }
+  if (els.btnAppsMenu && els.appsOptionsMenu) {
+    els.btnAppsMenu.addEventListener('click', ev => {
+      ev.stopPropagation?.();
+      if (isUiLocked()) return;
+      setMenuOpen(!state.menuOpen);
+    });
+  }
+
   els.appSearch.addEventListener('input', () => {
     state.appsPageLimit = PAGE_SIZE;
+    if (els.appSearchClear) els.appSearchClear.hidden = !els.appSearch.value;
     clearTimeout(appSearchTimer);
     if (!els.appSearch.value) {
       renderApps();
@@ -1108,6 +1399,15 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     }
     appSearchTimer = setTimeout(() => renderApps(), 120);
   });
+  if (els.appSearchClear) {
+    els.appSearchClear.addEventListener('click', () => {
+      clearTimeout(appSearchTimer);
+      els.appSearch.value = '';
+      els.appSearchClear.hidden = true;
+      state.appsPageLimit = PAGE_SIZE;
+      renderApps();
+    });
+  }
 
   for (const chip of els.appFilterChips) {
     chip.addEventListener('click', () => {
@@ -1156,8 +1456,18 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
   });
 
   els.appsList.addEventListener('click', ev => {
-    const sw = ev.target.closest('.switch');
-    if (!sw || sw.disabled || isUiLocked()) return;
+    const directSw = ev.target?.closest?.('.switch');
+    const card = directSw ? null : ev.target?.closest?.('.app-card');
+    const sw = directSw || card?.querySelector?.('.switch') || null;
+    if (!sw || isUiLocked()) return;
+    if (sw.disabled) {
+      if (sw.dataset.lockedReason === 'protected') {
+        showToast('该应用受核心/桌面/输入法保护，不可强停', 'error');
+      } else if (sw.dataset.lockedReason === 'system-off') {
+        showToast('请先开启“允许强停黑名单系统应用”后再勾选系统应用');
+      }
+      return;
+    }
     const pkg = sw.dataset.pkg;
     const listKey = sw.dataset.listKey || 'whitelist';
     const cmd = sw.dataset.actionMode === 'remove' ? 'list-remove' : 'list-toggle';
@@ -1174,37 +1484,62 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     });
   }
 
-  els.delayForm.addEventListener('submit', async ev => {
-    ev.preventDefault();
-    if (!state.status || isUiLocked()) return;
-    const ms = Number(els.delayInput.value);
+  async function submitDelayForm(inputEl) {
+    if (!state.status || isUiLocked() || !inputEl) return;
+    const ms = Number(inputEl.value);
     if (!Number.isInteger(ms) || ms < 100 || ms > 30000) {
       showToast('请输入 100–30000 之间的整数毫秒值', 'error');
       return;
     }
+    els.delayInput.value = String(ms);
+    if (els.quickDelayInput) els.quickDelayInput.value = String(ms);
     await runAction(() => apiCall('set-config', 'DELAY_MS', String(ms)), `防抖延迟已设为 ${ms}ms`);
+  }
+
+  els.delayForm.addEventListener('submit', async ev => {
+    ev.preventDefault();
+    await submitDelayForm(els.delayInput);
   });
+  if (els.quickDelayForm && els.quickDelayInput) {
+    els.quickDelayForm.addEventListener('submit', async ev => {
+      ev.preventDefault();
+      await submitDelayForm(els.quickDelayInput);
+    });
+  }
 
   for (const c of els.delayPresetBtns) {
     c.addEventListener('click', () => {
       if (!state.status || isUiLocked()) return;
       const ms = Number(c.dataset.delay);
       els.delayInput.value = String(ms);
+      if (els.quickDelayInput) els.quickDelayInput.value = String(ms);
       runAction(() => apiCall('set-config', 'DELAY_MS', String(ms)), `防抖延迟已设为 ${ms}ms`);
     });
   }
 
-  const bindConfigSwitch = (btn, key, label) => {
-    btn.addEventListener('click', () => {
+  const configSwitchLabels = {
+    SKIP_ACTIVE_AUDIO: '音频保护',
+    ALLOW_SYSTEM_APPS: '系统应用强停',
+    PURGE_ON_UNINSTALL: '卸载清理',
+  };
+  for (const [btn, key] of els.configSwitchEntries) {
+    btn.addEventListener('click', async () => {
       if (!state.status || isUiLocked()) return;
       const current = btn.getAttribute('aria-checked') === 'true';
       const next = current ? 'false' : 'true';
-      runAction(() => apiCall('set-config', key, next), `${label}已${next === 'true' ? '开启' : '关闭'}`, key === 'ALLOW_SYSTEM_APPS');
+      const label = configSwitchLabels[key] || key;
+      const autoRevealed = key === 'ALLOW_SYSTEM_APPS' && next === 'true' && !state.showSystemApps;
+      const toastMsg = autoRevealed
+        ? '系统应用强停已开启，已展开系统应用列表'
+        : `${label}已${next === 'true' ? '开启' : '关闭'}`;
+      if (autoRevealed) {
+        state.showSystemApps = true;
+        saveShowSystemPref(true);
+        syncToolbarOptionsUi();
+      }
+      await runAction(() => apiCall('set-config', key, next), toastMsg, key === 'ALLOW_SYSTEM_APPS');
     });
-  };
-  bindConfigSwitch(els.switchSkipAudio, 'SKIP_ACTIVE_AUDIO', '音频保护');
-  bindConfigSwitch(els.switchAllowSystem, 'ALLOW_SYSTEM_APPS', '系统应用强停');
-  bindConfigSwitch(els.switchPurgeUninstall, 'PURGE_ON_UNINSTALL', '卸载清理');
+  }
 
   for (const c of els.logLevelChips) {
     c.addEventListener('click', () => {
@@ -1307,8 +1642,20 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
       syncStatus({ silent: true });
     }
   };
+  const onDocClickForMenu = ev => {
+    if (!state.menuOpen) return;
+    if (ev.target?.closest?.('#apps-options-menu') || ev.target?.closest?.('#btn-apps-menu')) return;
+    setMenuOpen(false);
+  };
+  const onDocKeyDownForMenu = ev => {
+    if (state.menuOpen && ev.key === 'Escape') {
+      setMenuOpen(false);
+    }
+  };
   if (typeof doc.addEventListener === 'function') {
     doc.addEventListener('visibilitychange', onVisibilityChange);
+    doc.addEventListener('click', onDocClickForMenu);
+    doc.addEventListener('keydown', onDocKeyDownForMenu);
   }
 
   let mediaQuery = null;
@@ -1331,6 +1678,8 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     }
   }
 
+  loadShowSystemPref();
+  syncToolbarOptionsUi();
   loadThemePref();
   applyTheme(false);
   updateControlsAvailability();
@@ -1351,6 +1700,8 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
       if (labelAbortController) labelAbortController.abort();
       if (typeof doc.removeEventListener === 'function') {
         doc.removeEventListener('visibilitychange', onVisibilityChange);
+        doc.removeEventListener('click', onDocClickForMenu);
+        doc.removeEventListener('keydown', onDocKeyDownForMenu);
       }
       if (mediaQuery && onMediaChange) {
         try {

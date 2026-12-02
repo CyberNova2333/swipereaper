@@ -167,33 +167,57 @@ function querySliceViaBridge(slice) {
   return pm.support ? pm.getPackagesInfo(slice) : getPackagesInfo(slice);
 }
 
-function extractLabelsFromSlice(slice, map) {
+export function getAppIconUrl(pkg) {
+  if (typeof pkg !== 'string' || !pkg) return '';
+  if (pkg !== 'android' && !isValidPackageName(pkg)) return '';
+  return `ksu://icon/${encodeURIComponent(pkg)}`;
+}
+
+function normalizePackageMeta(info) {
+  if (!info || !info.packageName || info.error) return null;
+  const label = typeof info.appLabel === 'string' ? info.appLabel.trim() : '';
+  const versionName = typeof info.versionName === 'string' ? info.versionName.trim() : '';
+  const rawVc = info.versionCode;
+  const parsedVc = rawVc === undefined || rawVc === null || rawVc === '' ? NaN : Number(rawVc);
+  const versionCode = Number.isFinite(parsedVc) && parsedVc >= 0 ? parsedVc : null;
+  const rawUid = info.uid;
+  const parsedUid = rawUid === undefined || rawUid === null || rawUid === '' ? NaN : Number(rawUid);
+  const uid = Number.isInteger(parsedUid) && parsedUid >= 0 ? parsedUid : null;
+  const isSystem = typeof info.isSystem === 'boolean' ? info.isSystem : null;
+  if (!label && !versionName && uid === null && isSystem === null) return null;
+  return { label, versionName, versionCode, uid, isSystem };
+}
+
+function extractMetaFromSlice(slice, map) {
   if (slice.length === 0) return;
   try {
     const infos = querySliceViaBridge(slice);
     if (Array.isArray(infos)) {
       for (const info of infos) {
-        if (info && info.packageName && info.appLabel) {
-          map.set(info.packageName, String(info.appLabel));
-        }
+        const meta = normalizePackageMeta(info);
+        if (meta) map.set(String(info.packageName), meta);
       }
     }
   } catch {
     if (slice.length === 1) return;
-    // Binary-split failing batches so one uninstalled manual package does not drop 39 valid labels.
+    // Binary-split failing batches so one uninstalled manual package does not drop 39 valid entries.
     const mid = Math.floor(slice.length / 2);
-    extractLabelsFromSlice(slice.slice(0, mid), map);
-    extractLabelsFromSlice(slice.slice(mid), map);
+    extractMetaFromSlice(slice.slice(0, mid), map);
+    extractMetaFromSlice(slice.slice(mid), map);
   }
 }
 
-export async function enrichAppLabels(pkgList, options = {}) {
+export async function enrichAppMeta(pkgList, options = {}) {
   const map = new Map();
   if (!Array.isArray(pkgList) || pkgList.length === 0) return map;
   if (typeof globalThis.ksu === 'undefined') return map;
 
-  const existing = options.existingLabels;
-  const pending = existing instanceof Map
+  const existing = options.existingMeta instanceof Map
+    ? options.existingMeta
+    : options.existingLabels instanceof Map
+      ? options.existingLabels
+      : null;
+  const pending = existing
     ? pkgList.filter(pkg => typeof pkg === 'string' && pkg && !existing.has(pkg))
     : pkgList.filter(pkg => typeof pkg === 'string' && pkg);
   if (pending.length === 0) return map;
@@ -207,9 +231,9 @@ export async function enrichAppLabels(pkgList, options = {}) {
     if (signal?.aborted) break;
     const slice = pending.slice(i, i + batchSize);
     const batchMap = new Map();
-    extractLabelsFromSlice(slice, batchMap);
-    for (const [pkg, label] of batchMap.entries()) {
-      map.set(pkg, label);
+    extractMetaFromSlice(slice, batchMap);
+    for (const [pkg, meta] of batchMap.entries()) {
+      map.set(pkg, meta);
     }
     if (onBatch && batchMap.size > 0 && !signal?.aborted) {
       onBatch(batchMap);
@@ -219,6 +243,27 @@ export async function enrichAppLabels(pkgList, options = {}) {
     }
   }
   return map;
+}
+
+export async function enrichAppLabels(pkgList, options = {}) {
+  const labels = new Map();
+  const onBatchLabel = typeof options.onBatch === 'function' ? options.onBatch : null;
+  const metaMap = await enrichAppMeta(pkgList, {
+    ...options,
+    onBatch: onBatchLabel
+      ? batchMeta => {
+          const labelBatch = new Map();
+          for (const [pkg, meta] of batchMeta.entries()) {
+            if (meta.label) labelBatch.set(pkg, meta.label);
+          }
+          if (labelBatch.size > 0) onBatchLabel(labelBatch);
+        }
+      : undefined,
+  });
+  for (const [pkg, meta] of metaMap.entries()) {
+    if (meta.label) labels.set(pkg, meta.label);
+  }
+  return labels;
 }
 
 export function createApiClient(

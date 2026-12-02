@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: ksu:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <link rel="icon" href="data:,">
   <title>SwipeReaper</title>
   <link rel="stylesheet" href="/internal/insets.css">
@@ -90,13 +90,116 @@
           </div>
         </div>
 
-        <div class="card">
+        <div id="quick-config-card" class="card quick-config-card" aria-label="划卡即停配置">
+          <div class="section-head quick-config-head">
+            <div class="quick-config-title-wrap">
+              <h2>划卡即停配置</h2>
+              <span id="quick-config-summary" class="quick-config-summary mono">读取配置中…</span>
+            </div>
+            <button id="toggle-quick-config" class="chip chip-sm" type="button" aria-expanded="true" aria-controls="quick-config-body">收起</button>
+          </div>
+
+          <div id="quick-config-body" class="quick-config-body">
+            <div class="mode-seg" role="group" aria-label="工作模式选择">
+              <button type="button" class="mode-seg-btn is-active" data-mode-option="whitelist" aria-pressed="true" disabled>白名单模式（其余全停）</button>
+              <button type="button" class="mode-seg-btn" data-mode-option="blacklist" aria-pressed="false" disabled>黑名单模式（仅停选中）</button>
+            </div>
+
+            <div class="quick-delay-block">
+              <div class="quick-subhead">
+                <span class="field-title">划卡防抖延迟 (ms)</span>
+                <span class="small muted">二次确认不在前台后强停</span>
+              </div>
+              <div class="chip-row" role="group" aria-label="常用延迟预设">
+                <button class="chip chip-btn" type="button" data-delay="300" aria-pressed="false" disabled>300ms</button>
+                <button class="chip chip-btn" type="button" data-delay="500" aria-pressed="false" disabled>500ms</button>
+                <button class="chip chip-btn is-active" type="button" data-delay="800" aria-pressed="true" disabled>800ms</button>
+                <button class="chip chip-btn" type="button" data-delay="1500" aria-pressed="false" disabled>1.5s</button>
+                <button class="chip chip-btn" type="button" data-delay="3000" aria-pressed="false" disabled>3s</button>
+              </div>
+              <form id="quick-delay-form" class="interval-input-row">
+                <input id="quick-delay-input" class="num-input num-input-sm mono" name="quick-delay" type="number" inputmode="numeric" min="100" max="30000" step="50" placeholder="800" aria-label="快捷防抖延迟毫秒数" required disabled>
+                <button id="quick-save-delay" class="btn btn-tonal btn-sm" type="submit" disabled>应用延迟</button>
+              </form>
+            </div>
+
+            <div class="quick-switch-list">
+              <div class="setting-row setting-row-compact">
+                <div class="setting-text">
+                  <div class="setting-title">播放音频时跳过强停</div>
+                  <p class="setting-desc">音频输出或媒体会话播放中自动豁免。</p>
+                </div>
+                <button id="quick-switch-skip-audio" class="switch config-switch" type="button" role="switch" data-config-key="SKIP_ACTIVE_AUDIO" aria-checked="true" aria-label="播放音频时跳过强停" disabled>
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </button>
+              </div>
+
+              <div class="setting-row setting-row-compact">
+                <div class="setting-text">
+                  <div class="setting-title">允许强停黑名单系统应用</div>
+                  <p class="setting-desc">开启后可对非核心系统应用勾选加入黑名单强停。</p>
+                </div>
+                <button id="quick-switch-allow-system" class="switch config-switch" type="button" role="switch" data-config-key="ALLOW_SYSTEM_APPS" aria-checked="false" aria-label="允许强停黑名单系统应用" disabled>
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card apps-toolbar-card">
           <div class="section-head">
             <div>
-              <h2 id="apps-list-title">应用白名单管理</h2>
-              <p id="apps-mode-hint" class="section-desc">开启开关将应用加入白名单：划掉卡片时自动放行，不执行强停。</p>
+              <h2 id="apps-list-title">白名单豁免范围</h2>
+              <p id="apps-mode-hint" class="section-desc">开启卡片开关加入白名单：划掉卡片时自动放行，其余第三方应用执行强停。</p>
             </div>
-            <button id="reload-apps" class="btn btn-tonal btn-sm" type="button" disabled>刷新应用</button>
+            <div class="apps-toolbar-actions">
+              <button id="toggle-show-system" class="sys-toggle-btn" type="button" aria-pressed="false" title="显示或隐藏系统应用">
+                <span class="sys-toggle-dot" aria-hidden="true"></span>
+                <span>系统应用</span>
+              </button>
+              <div class="menu-anchor">
+                <button id="btn-apps-menu" class="icon-btn icon-btn-sm" type="button" aria-label="更多应用列表选项" title="列表选项" aria-haspopup="menu" aria-expanded="false" aria-controls="apps-options-menu">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
+                    <circle cx="12" cy="5" r="2"></circle>
+                    <circle cx="12" cy="12" r="2"></circle>
+                    <circle cx="12" cy="19" r="2"></circle>
+                  </svg>
+                </button>
+                <div id="apps-options-menu" class="dropdown-menu" role="menu" aria-label="应用列表设置" hidden>
+                  <div class="dropdown-group" role="group" aria-label="排序方式">
+                    <button class="dropdown-item is-selected" type="button" role="menuitemradio" data-sort-option="selected" aria-checked="true">
+                      <span>已选范围优先</span>
+                      <span class="dropdown-check" aria-hidden="true">✓</span>
+                    </button>
+                    <button class="dropdown-item" type="button" role="menuitemradio" data-sort-option="name" aria-checked="false">
+                      <span>按应用名称</span>
+                      <span class="dropdown-check" aria-hidden="true">✓</span>
+                    </button>
+                    <button class="dropdown-item" type="button" role="menuitemradio" data-sort-option="pkg" aria-checked="false">
+                      <span>按包名排序</span>
+                      <span class="dropdown-check" aria-hidden="true">✓</span>
+                    </button>
+                  </div>
+                  <div class="dropdown-group" role="group" aria-label="显示与列表操作">
+                    <button id="menu-show-system" class="dropdown-item" type="button" role="menuitemcheckbox" aria-checked="false">
+                      <span>显示系统应用</span>
+                      <span class="dropdown-check" aria-hidden="true">✓</span>
+                    </button>
+                    <button id="menu-reverse-order" class="dropdown-item" type="button" role="menuitemcheckbox" aria-checked="false">
+                      <span>倒序排列</span>
+                      <span class="dropdown-check" aria-hidden="true">✓</span>
+                    </button>
+                    <button id="menu-toggle-manual" class="dropdown-item" type="button" role="menuitem" aria-expanded="false" aria-controls="manual-pkg-wrap">
+                      <span>手动添加包名</span>
+                    </button>
+                    <button id="reload-apps" class="dropdown-item" type="button" role="menuitem" disabled>
+                      <span>刷新应用列表</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
 
           <div class="filter-controls">
@@ -105,27 +208,35 @@
                 <circle cx="11" cy="11" r="7"></circle>
                 <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
               </svg>
-              <input id="app-search" class="search-input" type="search" placeholder="搜索应用名或包名…" aria-label="搜索应用" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+              <input id="app-search" class="search-input search-input-clearable" type="search" placeholder="搜索应用名或包名…" aria-label="搜索应用" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+              <button id="app-search-clear" class="search-clear-btn" type="button" aria-label="清空搜索" hidden>×</button>
             </label>
             <div class="chip-row" role="group" aria-label="应用筛选">
               <button class="chip app-filter-chip is-active" type="button" data-app-filter="all" aria-pressed="true">全部</button>
-              <button class="chip app-filter-chip" type="button" data-app-filter="checked" aria-pressed="false">已勾选</button>
-              <button class="chip app-filter-chip" type="button" data-app-filter="thirdParty" aria-pressed="false">第三方</button>
-              <button class="chip app-filter-chip" type="button" data-app-filter="system" aria-pressed="false">系统应用</button>
+              <button class="chip app-filter-chip" type="button" data-app-filter="checked" aria-pressed="false">已选范围</button>
+              <button class="chip app-filter-chip" type="button" data-app-filter="target" aria-pressed="false">划卡强停</button>
+              <button class="chip app-filter-chip" type="button" data-app-filter="thirdParty" aria-pressed="false">仅第三方</button>
             </div>
           </div>
 
-          <form id="manual-pkg-form" class="manual-pkg-form">
-            <select id="manual-pkg-list" class="select-input" aria-label="目标名单" disabled>
-              <option value="whitelist">白名单</option>
-              <option value="blacklist">黑名单</option>
-            </select>
-            <input id="manual-pkg-input" class="text-input mono" type="text" placeholder="手动输入包名，如 com.tencent.mm" aria-label="手动添加包名" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
-            <button id="manual-pkg-add" class="btn btn-outline btn-sm" type="submit" disabled>加入名单</button>
-          </form>
+          <div id="apps-scope-bar" class="apps-scope-bar" hidden>
+            <span id="apps-scope-text">当前已隐藏系统应用</span>
+            <button id="btn-reveal-system" class="btn-link" type="button">显示系统应用</button>
+          </div>
+
+          <div id="manual-pkg-wrap" hidden>
+            <form id="manual-pkg-form" class="manual-pkg-form">
+              <select id="manual-pkg-list" class="select-input" aria-label="目标名单" disabled>
+                <option value="whitelist">白名单</option>
+                <option value="blacklist">黑名单</option>
+              </select>
+              <input id="manual-pkg-input" class="text-input mono" type="text" placeholder="手动输入包名，如 com.tencent.mm" aria-label="手动添加包名" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+              <button id="manual-pkg-add" class="btn btn-outline btn-sm" type="submit" disabled>加入名单</button>
+            </form>
+          </div>
         </div>
 
-        <div id="apps-list" class="package-list" aria-busy="true">
+        <div id="apps-list" class="package-list app-card-list" aria-busy="true">
           <div class="card empty-state">正在读取已安装应用列表…</div>
         </div>
         <div id="apps-pagination" class="apps-pagination" hidden></div>
@@ -225,7 +336,7 @@
               <div class="setting-title">播放音频时跳过强停</div>
               <p class="setting-desc">检测到该应用正在播放音频或媒体会话处于播放态时跳过强停。</p>
             </div>
-            <button id="switch-skip-audio" class="switch" type="button" role="switch" aria-checked="true" aria-label="播放音频时跳过强停" disabled>
+            <button id="switch-skip-audio" class="switch config-switch" type="button" role="switch" data-config-key="SKIP_ACTIVE_AUDIO" aria-checked="true" aria-label="播放音频时跳过强停" disabled>
               <span class="switch-track"><span class="switch-thumb"></span></span>
             </button>
           </div>
@@ -235,7 +346,7 @@
               <div class="setting-title">允许强停黑名单系统应用</div>
               <p class="setting-desc">仅当系统应用未在硬编码核心保护名单且被手动加入 blacklist.txt 时生效。</p>
             </div>
-            <button id="switch-allow-system" class="switch" type="button" role="switch" aria-checked="false" aria-label="允许强停黑名单系统应用" disabled>
+            <button id="switch-allow-system" class="switch config-switch" type="button" role="switch" data-config-key="ALLOW_SYSTEM_APPS" aria-checked="false" aria-label="允许强停黑名单系统应用" disabled>
               <span class="switch-track"><span class="switch-thumb"></span></span>
             </button>
           </div>
@@ -245,7 +356,7 @@
               <div class="setting-title">卸载模块时清理配置与日志</div>
               <p class="setting-desc">默认保留 /data/adb/swipereaper；开启后卸载模块时将彻底移除。</p>
             </div>
-            <button id="switch-purge-uninstall" class="switch" type="button" role="switch" aria-checked="false" aria-label="卸载模块时清理配置" disabled>
+            <button id="switch-purge-uninstall" class="switch config-switch" type="button" role="switch" data-config-key="PURGE_ON_UNINSTALL" aria-checked="false" aria-label="卸载模块时清理配置" disabled>
               <span class="switch-track"><span class="switch-thumb"></span></span>
             </button>
           </div>
