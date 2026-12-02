@@ -1,0 +1,61 @@
+{
+  "$schema": "https://raw.githubusercontent.com/CyberNova2333/cybernova-homepage/main/public/schemas/repo-meta.v1.json",
+  "schemaVersion": 1,
+  "slug": "swipereaper",
+  "name": "SwipeReaper",
+  "title": {
+    "zh": "SwipeReaper · 事件驱动零轮询 Android 划卡即停 Root 模块",
+    "en": "SwipeReaper · Zero-Polling Event-Driven Android Swipe-to-Stop Root Module"
+  },
+  "visibility": "public",
+  "status": "active",
+  "category": "system-infra",
+  "featured": false,
+  "order": 16,
+  "repository": "https://github.com/CyberNova2333/swipereaper",
+  "license": "AGPL-3.0-only",
+  "primaryLanguage": "Rust",
+  "techStack": [
+    "Rust (Zero-Dependency Static ARM64 Daemon)",
+    "Android NDK / Bionic Static ELF",
+    "Magisk / KernelSU / APatch Root Module",
+    "POSIX Shell (mksh / BusyBox)",
+    "Material Design 3 + Monet WebUI (Vanilla ESM)"
+  ],
+  "tags": [
+    "android",
+    "root",
+    "magisk",
+    "kernelsu",
+    "apatch",
+    "rust",
+    "daemon",
+    "webui",
+    "force-stop"
+  ],
+  "summary": {
+    "zh": "适配 Magisk / KernelSU / APatch 的轻量级原生划卡即停 Root 模块：静态链接 arm64-v8a Rust 守护进程通过 UID 鉴权的 logcat events 零轮询监听最近任务划卡事件，经防抖、多用户前台确认、音频播放豁免与核心组件硬编码保护后自动执行 am force-stop，并内置支持 inotify 热重载与黑白名单管理的 MD3 Monet WebUI。",
+    "en": "Lightweight swipe-to-stop Android root module compatible with Magisk, KernelSU, and APatch: a statically linked arm64-v8a Rust daemon reads UID-authenticated logcat events with zero polling, verifies multi-user foreground and audio playback guards after configurable debounce, executes am force-stop cleanly, and ships a Material Design 3 Monet WebUI with inotify hot reload."
+  },
+  "highlights": {
+    "zh": [
+      "零外部依赖纯 Rust 原生守护进程（arm64-v8a 静态剥离 ELF），通过 logcat -v threadtime,uid 源头过滤与 inotify/Condvar 阻塞等待实现零轮询极低开销",
+      "严格多维防护：系统 UID 1000 事件鉴权、硬编码核心/Root 管理器/默认桌面/输入法保护、Android 10–16 音频会话豁免及多用户 (user_id, package) 隔离调度",
+      "全框架兼容脚本与 MD3 Monet WebUI：支持白名单/黑名单热重载、512KB 日志自动截断及一键打包 SwipeReaper-v1.0.0.zip"
+    ],
+    "en": [
+      "Zero-dependency static arm64-v8a Rust daemon blocking on UID-filtered logcat events, inotify, and Condvar timers with zero polling overhead",
+      "Defense-in-depth guards: system UID 1000 event validation, hardcoded core/root-manager/launcher/IME exemptions, Android 10–16 audio playback checks, and per-user (user_id, package) scheduling",
+      "Cross-framework Magisk / KernelSU / APatch module lifecycle scripts and a Material Design 3 Monet WebUI with live hot reload and 512KB log rotation"
+    ]
+  },
+  "quickStart": [
+    "make test",
+    "make lint",
+    "./build.sh"
+  ],
+  "additionalTermsConsent": {
+    "CyberNova": true
+  },
+  "updatedAt": "2026-12-02"
+}

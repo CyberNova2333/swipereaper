@@ -1,0 +1,5 @@
+/daemon/target/
+/dist/
+*.zip
+*.tmp.*
+.DS_Store
