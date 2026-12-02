@@ -66,12 +66,18 @@ export function buildCommand(command, args = []) {
   if (VALID_SIMPLE_CMDS.has(command) && args.length === 0) {
     return `${CONTROL} ${command}`;
   }
+  if (command === 'set-paused' && args.length === 1) {
+    const paused = String(args[0]);
+    if (paused === 'true' || paused === 'false') {
+      return `${CONTROL} set-paused ${paused}`;
+    }
+  }
   if (command === 'set-config' && args.length === 2) {
     const [key, val] = [String(args[0]), String(args[1])];
     if (key === 'MODE' && (val === 'whitelist' || val === 'blacklist')) {
       return `${CONTROL} set-config MODE ${val}`;
     }
-    if (key === 'DELAY_MS' && /^\d{3,5}$/.test(val)) {
+    if (key === 'DELAY_MS' && /^[1-9]\d{2,4}$/.test(val)) {
       const ms = Number(val);
       if (Number.isInteger(ms) && ms >= 100 && ms <= 30000) {
         return `${CONTROL} set-config DELAY_MS ${ms}`;
@@ -311,19 +317,26 @@ export function createApiClient(
     }
 
     let timedOut = false;
+    let started = false;
     let timer;
 
     // Wait for prior in-flight shell command to settle before spawning the next one, avoiding .ctl.lock races.
     const execPromise = queueTail.then(() => {
       if (timedOut) return null;
-      return Promise.resolve().then(() => executor(shellCommand));
+      return Promise.resolve().then(() => {
+        started = true;
+        return executor(shellCommand);
+      });
     });
     queueTail = execPromise.catch(() => {});
 
     const timeoutPromise = new Promise((_, reject) => {
       timer = setTimeout(() => {
         timedOut = true;
-        reject(new Error('Root 指令响应超时，请点击刷新重试'));
+        const message = started
+          ? 'Root 指令响应超时，后台执行尚未确认结束；请稍候后重新打开 WebUI 同步状态'
+          : 'Root 指令等待超时，前一条后台指令尚未确认结束，本次操作未执行；请稍候后重新打开 WebUI 同步状态';
+        reject(new Error(message));
       }, timeoutMs);
     });
 

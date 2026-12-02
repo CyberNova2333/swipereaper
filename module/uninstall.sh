@@ -12,16 +12,22 @@ fi
 # shellcheck disable=SC1091
 . "$MODDIR/lib/common.sh"
 
-sr_stop_daemon
+# Validate before even reading/removing a PID through this path.
+[ ! -L "$STATE" ] || exit 1
+[ -e "$STATE" ] || exit 0
+[ -d "$STATE" ] || exit 1
+sr_lock_acquire || exit 1
+sr_stop_daemon || { sr_lock_release; exit 1; }
 
 if [ -d "$STATE" ] && [ ! -L "$STATE" ]; then
     _purge=$(sr_read_config_val PURGE_ON_UNINSTALL false)
     _purge=$(sr_parse_bool "$_purge" false)
-    rm -f "$STATE/swipereaper.pid" "$STATE/daemon.lock" "$STATE/state.json" "$STATE/paused" \
-        "$STATE/.ctl.lock.flock" "$STATE/io.lock"
-    rm -rf "$STATE/.ctl.lock" "$STATE/.ctl.lock.reap"
+    rm -f "$STATE/swipereaper.pid" "$STATE/state.json" "$STATE/paused"
+    # Keep lock inodes stable while queued callers may still hold descriptors.
 
     if [ "$_purge" = "true" ] || [ -f "$STATE/.purge" ]; then
         rm -rf "$STATE"
     fi
 fi
+
+sr_lock_release

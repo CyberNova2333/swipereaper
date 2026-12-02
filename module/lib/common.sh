@@ -12,9 +12,15 @@ GETPROP_CMD=${SWIPEREAPER_GETPROP_CMD:-getprop}
 MAGISK_CMD=${SWIPEREAPER_MAGISK_CMD:-magisk}
 
 _SR_CTL_LOCK_HELD=0
+_SR_CTL_LOCK_OWNER=""
+_SR_REAPER_HELD=0
 _SR_IO_LOCK_HELD=0
 _SR_LOCK_MODE=""
+_SR_FLOCK_CHECKED=0
+_SR_FLOCK_IMPL=""
+_SR_FLOCK_BIN=""
 _SR_HIDDEN_MAGISK_DONE=0
+_SR_HIDDEN_MAGISK_FAILED=0
 _SR_HIDDEN_MAGISK=""
 
 sr_find_busybox() {
@@ -65,22 +71,37 @@ sr_parse_bool() {
     esac
 }
 
-sr_clamp_delay_ms() {
+# Match Rust's unsigned decimal parser without overflowing shell arithmetic.
+# Values read from existing files may have leading zeros or an explicit plus sign.
+sr_parse_delay_ms() {
     _sr_dval=${1:-}
-    _sr_ddef=${2:-800}
-    case "$_sr_dval" in
-        ''|*[!0-9]*)
-            printf '%s\n' "$_sr_ddef"
-            return 0
-            ;;
-    esac
-    if [ "$_sr_dval" -lt 100 ] 2>/dev/null; then
+    case "$_sr_dval" in +*) _sr_dval=${_sr_dval#+} ;; esac
+    case "$_sr_dval" in ''|*[!0-9]*) return 1 ;; esac
+    _sr_dval=${_sr_dval#"${_sr_dval%%[!0]*}"}
+    [ -n "$_sr_dval" ] || _sr_dval=0
+    [ "${#_sr_dval}" -le 20 ] || return 1
+    if [ "${#_sr_dval}" -eq 20 ]; then
+        _sr_hi=${_sr_dval%??????????}
+        _sr_lo=${_sr_dval#??????????}
+        if [ "$_sr_hi" -gt 1844674407 ] || {
+            [ "$_sr_hi" -eq 1844674407 ] && [ "$_sr_lo" -gt 3709551615 ];
+        }; then
+            return 1
+        fi
+    fi
+    if [ "${#_sr_dval}" -gt 5 ]; then
+        printf '30000\n'
+    elif [ "$_sr_dval" -lt 100 ]; then
         printf '100\n'
-    elif [ "$_sr_dval" -gt 30000 ] 2>/dev/null; then
+    elif [ "$_sr_dval" -gt 30000 ]; then
         printf '30000\n'
     else
         printf '%s\n' "$_sr_dval"
     fi
+}
+
+sr_clamp_delay_ms() {
+    sr_parse_delay_ms "${1:-}" || printf '%s\n' "${2:-800}"
 }
 
 sr_mktemp_file() {
@@ -106,6 +127,7 @@ sr_atomic_write_text() {
     _sr_text=$2
     _sr_mode=${3:-600}
     [ ! -L "$_sr_dest" ] || return 1
+    [ ! -e "$_sr_dest" ] || [ -f "$_sr_dest" ] || return 1
     _sr_dir=${_sr_dest%/*}
     [ "$_sr_dir" != "$_sr_dest" ] || _sr_dir=.
     _sr_base=${_sr_dest##*/}
@@ -126,6 +148,7 @@ sr_atomic_copy_file() {
     _sr_mode=${3:-600}
     [ -r "$_sr_src" ] || return 1
     [ ! -L "$_sr_dest" ] || return 1
+    [ ! -e "$_sr_dest" ] || [ -f "$_sr_dest" ] || return 1
     _sr_dir=${_sr_dest%/*}
     [ "$_sr_dir" != "$_sr_dest" ] || _sr_dir=.
     _sr_base=${_sr_dest##*/}
@@ -145,20 +168,42 @@ sr_ensure_state_dir() {
     if [ -L "$STATE" ] || [ ! -d "$STATE" ]; then
         return 1
     fi
-    chmod 700 "$STATE" 2>/dev/null || true
+    chmod 700 "$STATE" 2>/dev/null || return 1
 
+    _sr_init_missing=0
     for _sr_file in config.conf whitelist.txt blacklist.txt; do
         [ ! -L "$STATE/$_sr_file" ] || return 1
-        if [ ! -f "$STATE/$_sr_file" ]; then
-            if [ -f "$MODDIR/defaults/$_sr_file" ]; then
-                sr_atomic_copy_file "$MODDIR/defaults/$_sr_file" "$STATE/$_sr_file" 600 || return 1
-            else
-                sr_atomic_write_text "$STATE/$_sr_file" "" 600 || return 1
-            fi
+        [ ! -e "$STATE/$_sr_file" ] || [ -f "$STATE/$_sr_file" ] || return 1
+        if [ -f "$STATE/$_sr_file" ]; then
+            chmod 600 "$STATE/$_sr_file" 2>/dev/null || return 1
         else
-            chmod 600 "$STATE/$_sr_file" 2>/dev/null || true
+            _sr_init_missing=1
         fi
     done
+    [ "$_sr_init_missing" = 1 ] || return 0
+
+    _sr_init_owns_lock=0
+    if [ "$_SR_CTL_LOCK_HELD" != 1 ]; then
+        sr_lock_acquire || return 1
+        _sr_init_owns_lock=1
+    fi
+    _sr_init_status=0
+    for _sr_file in config.conf whitelist.txt blacklist.txt; do
+        if [ -L "$STATE/$_sr_file" ] || { [ -e "$STATE/$_sr_file" ] && [ ! -f "$STATE/$_sr_file" ]; }; then
+            _sr_init_status=1
+            break
+        fi
+        # Recheck under the same lock used by user configuration updates.
+        if [ ! -f "$STATE/$_sr_file" ]; then
+            if [ -f "$MODDIR/defaults/$_sr_file" ]; then
+                sr_atomic_copy_file "$MODDIR/defaults/$_sr_file" "$STATE/$_sr_file" 600 || { _sr_init_status=1; break; }
+            else
+                sr_atomic_write_text "$STATE/$_sr_file" "" 600 || { _sr_init_status=1; break; }
+            fi
+        fi
+    done
+    if [ "$_sr_init_owns_lock" = 1 ]; then sr_lock_release; fi
+    return "$_sr_init_status"
 }
 
 sr_detect_framework() {
@@ -212,18 +257,37 @@ sr_valid_pkg() {
     esac
 }
 
+# Root manager BusyBox and Android/host timeout support this common invocation.
+# If the capability is missing, fail rather than leave a bridge request hanging.
+sr_run_query() {
+    _sr_query_limit=$1
+    shift
+    if sr_bb_has timeout; then
+        "$SR_BB" timeout -k 1 "$_sr_query_limit" "$@"
+    elif command -v timeout >/dev/null 2>&1; then
+        timeout -k 1 "$_sr_query_limit" "$@"
+    else
+        return 127
+    fi
+}
+
 sr_detect_hidden_magisk() {
     if [ "$_SR_HIDDEN_MAGISK_DONE" = "0" ]; then
         _SR_HIDDEN_MAGISK_DONE=1
         _SR_HIDDEN_MAGISK=""
         if command -v "$MAGISK_CMD" >/dev/null 2>&1; then
-            _sr_mraw=$("$MAGISK_CMD" --sqlite "SELECT value FROM strings WHERE key='requester'" 2>/dev/null | head -n 1 | tr -d '\r' || true)
-            _sr_mraw=${_sr_mraw#value=}
-            if sr_valid_pkg "$_sr_mraw"; then
-                _SR_HIDDEN_MAGISK=$_sr_mraw
+            if _sr_mraw=$(sr_run_query 4 "$MAGISK_CMD" --sqlite "SELECT value FROM strings WHERE key='requester'" 2>/dev/null); then
+                _sr_mraw=$(printf '%s\n' "$_sr_mraw" | head -n 1 | tr -d '\r')
+                _sr_mraw=${_sr_mraw#value=}
+                if sr_valid_pkg "$_sr_mraw"; then
+                    _SR_HIDDEN_MAGISK=$_sr_mraw
+                fi
+            else
+                _SR_HIDDEN_MAGISK_FAILED=1
             fi
         fi
     fi
+    [ "$_SR_HIDDEN_MAGISK_FAILED" = 0 ] || return 2
     [ -n "$_SR_HIDDEN_MAGISK" ] || return 1
     printf '%s\n' "$_SR_HIDDEN_MAGISK"
 }
@@ -270,7 +334,7 @@ sr_is_core_protected() {
 }
 
 sr_read_pid() {
-    if [ -L "$STATE/swipereaper.pid" ] || [ ! -r "$STATE/swipereaper.pid" ]; then
+    if [ -L "$STATE" ] || [ -L "$STATE/swipereaper.pid" ] || [ ! -f "$STATE/swipereaper.pid" ] || [ ! -r "$STATE/swipereaper.pid" ]; then
         return 1
     fi
     _sr_pid=$(head -n 1 "$STATE/swipereaper.pid" 2>/dev/null | tr -d ' \t\r\n')
@@ -283,18 +347,15 @@ sr_read_pid() {
 
 sr_pid_is_daemon() {
     _sr_chk_pid=$1
+    case "$_sr_chk_pid" in ''|*[!0-9]*|0) return 1 ;; esac
     kill -0 "$_sr_chk_pid" 2>/dev/null || return 1
     if [ "${SWIPEREAPER_SKIP_PROC_CHECK:-0}" = "1" ]; then
         return 0
     fi
-    if [ -r "/proc/$_sr_chk_pid/cmdline" ]; then
-        _sr_cmd=$(tr '\0' ' ' < "/proc/$_sr_chk_pid/cmdline" 2>/dev/null || true)
-        case "$_sr_cmd" in
-            *swipereaperd*) return 0 ;;
-            *) return 1 ;;
-        esac
-    fi
-    return 1
+    _sr_exe=$(readlink "/proc/$_sr_chk_pid/exe" 2>/dev/null) || return 1
+    case "$_sr_exe" in *' (deleted)') _sr_exe=${_sr_exe%' (deleted)'} ;; esac
+    _sr_expected=$(readlink -f "$DAEMON_BIN" 2>/dev/null) || return 1
+    [ -n "$_sr_expected" ] && [ "$_sr_exe" = "$_sr_expected" ]
 }
 
 sr_daemon_alive() {
@@ -349,6 +410,7 @@ sr_start_daemon_bg() {
 }
 
 sr_stop_daemon() {
+    [ ! -L "$STATE" ] || return 1
     _sr_pid=$(sr_read_pid) || {
         rm -f "$STATE/swipereaper.pid"
         return 0
@@ -360,7 +422,7 @@ sr_stop_daemon() {
     kill -TERM "$_sr_pid" 2>/dev/null || true
     _sr_wait=0
     while [ "$_sr_wait" -lt 30 ]; do
-        if ! kill -0 "$_sr_pid" 2>/dev/null; then
+        if ! sr_pid_is_daemon "$_sr_pid"; then
             rm -f "$STATE/swipereaper.pid"
             return 0
         fi
@@ -370,27 +432,65 @@ sr_stop_daemon() {
             _sr_wait=$((_sr_wait + 10))
         fi
     done
-    kill -KILL "$_sr_pid" 2>/dev/null || true
+    # Revalidate the executable before escalating; a stale/reused PID is not ours.
+    if sr_pid_is_daemon "$_sr_pid"; then
+        kill -KILL "$_sr_pid" 2>/dev/null || return 1
+        _sr_wait=0
+        while [ "$_sr_wait" -lt 10 ] && sr_pid_is_daemon "$_sr_pid"; do
+            if sr_sleep_tick; then
+                _sr_wait=$((_sr_wait + 1))
+            else
+                _sr_wait=$((_sr_wait + 10))
+            fi
+        done
+        sr_pid_is_daemon "$_sr_pid" && return 1
+    fi
     rm -f "$STATE/swipereaper.pid"
     return 0
 }
 
+_sr_probe_flock() (
+    umask 077
+    _sr_probe_dir=$(mktemp -d "$STATE/.flock-probe.XXXXXX" 2>/dev/null) || exit 1
+    trap 'rm -rf "$_sr_probe_dir"' EXIT
+    trap 'exit 1' INT TERM HUP
+    cd "$_sr_probe_dir" || exit 1
+    exec 9>>probe || exit 1
+    "$@" -x -n 9 >/dev/null 2>&1 || exit 1
+    # A second open file description must fail to acquire the same lock. This
+    # rejects commands that accept the syntax but treat 9 as a pathname/no-op.
+    if (exec 9>&-; exec 9>>probe; "$@" -x -n 9 >/dev/null 2>&1); then
+        exit 1
+    fi
+    "$@" -u 9 >/dev/null 2>&1
+)
+
 _sr_has_flock() {
     [ "${SWIPEREAPER_DISABLE_FLOCK:-0}" != "1" ] || return 1
-    sr_bb_has flock && return 0
-    command -v flock >/dev/null 2>&1 && return 0
+    if [ "$_SR_FLOCK_CHECKED" = "1" ]; then
+        [ -n "$_SR_FLOCK_IMPL" ]
+        return $?
+    fi
+    _SR_FLOCK_CHECKED=1
+    if sr_bb_has flock && _sr_probe_flock "$SR_BB" flock; then
+        _SR_FLOCK_IMPL=busybox
+        return 0
+    fi
+    _SR_FLOCK_BIN=$(command -v flock 2>/dev/null || true)
+    if [ -n "$_SR_FLOCK_BIN" ] && _sr_probe_flock "$_SR_FLOCK_BIN"; then
+        _SR_FLOCK_IMPL=standalone
+        return 0
+    fi
     return 1
 }
 
 _sr_run_flock() {
-    [ "${SWIPEREAPER_DISABLE_FLOCK:-0}" != "1" ] || return 127
-    if sr_bb_has flock; then
-        "$SR_BB" flock "$@"
-    elif command -v flock >/dev/null 2>&1; then
-        flock "$@"
-    else
-        return 127
-    fi
+    _sr_has_flock || return 127
+    case "$_SR_FLOCK_IMPL" in
+        busybox) "$SR_BB" flock "$@" ;;
+        standalone) "$_SR_FLOCK_BIN" "$@" ;;
+        *) return 127 ;;
+    esac
 }
 
 _sr_lock_cleanup_trap() {
@@ -413,12 +513,16 @@ _sr_install_lock_traps() {
 _sr_write_lock_pid() {
     _sr_ldir=$1
     _sr_ptmp=$(sr_mktemp_file "$_sr_ldir" ".pid") || return 1
-    printf '%s\n' "$$" > "$_sr_ptmp" || { rm -f "$_sr_ptmp" 2>/dev/null || true; return 1; }
+    printf '%s\n' "$_SR_CTL_LOCK_OWNER" > "$_sr_ptmp" || { rm -f "$_sr_ptmp" 2>/dev/null || true; return 1; }
     mv -f "$_sr_ptmp" "$_sr_ldir/pid" || { rm -f "$_sr_ptmp" 2>/dev/null || true; return 1; }
 }
 
 sr_lock_acquire() {
     _sr_install_lock_traps
+    # $$ is the parent shell PID inside POSIX asynchronous/subshell blocks.
+    # The builtin opens procfs in this process, before any external helper runs.
+    read -r _SR_CTL_LOCK_OWNER _sr_proc_rest < /proc/self/stat || return 1
+    case "$_SR_CTL_LOCK_OWNER" in ''|*[!0-9]*|0) return 1 ;; esac
     if _sr_has_flock; then
         _sr_flock_file="$STATE/.ctl.lock.flock"
         [ ! -L "$_sr_flock_file" ] || return 1
@@ -446,11 +550,7 @@ sr_lock_acquire() {
     _sr_lock_dir="$STATE/.ctl.lock"
     _sr_reap_dir="$STATE/.ctl.lock.reap"
     _sr_tries=0
-    _sr_empty_age=0
-    _sr_reap_age=0
     while :; do
-        _sr_saw_empty=0
-        _sr_saw_reap=0
         [ ! -L "$_sr_lock_dir" ] || return 1
         if mkdir "$_sr_lock_dir" 2>/dev/null; then
             if _sr_write_lock_pid "$_sr_lock_dir"; then
@@ -462,79 +562,44 @@ sr_lock_acquire() {
             return 1
         fi
 
-        if [ -r "$_sr_lock_dir/pid" ] && [ ! -L "$_sr_lock_dir/pid" ]; then
-            _sr_empty_age=0
+        if [ -f "$_sr_lock_dir/pid" ] && [ ! -L "$_sr_lock_dir/pid" ]; then
             _sr_owner=$(tr -d ' \t\r\n' < "$_sr_lock_dir/pid" 2>/dev/null || true)
             _sr_stale=0
             case "$_sr_owner" in
-                ""|*[!0-9]*) _sr_stale=1 ;;
+                ''|*[!0-9]*|0) : ;;
                 *) kill -0 "$_sr_owner" 2>/dev/null || _sr_stale=1 ;;
             esac
-            if [ "$_sr_stale" = "1" ]; then
-                if mkdir "$_sr_reap_dir" 2>/dev/null; then
-                    _sr_reap_age=0
-                    if [ -r "$_sr_lock_dir/pid" ] && [ ! -L "$_sr_lock_dir/pid" ]; then
-                        _sr_owner2=$(tr -d ' \t\r\n' < "$_sr_lock_dir/pid" 2>/dev/null || true)
-                        if [ "$_sr_owner2" = "$_sr_owner" ]; then
-                            rm -rf "$_sr_lock_dir" 2>/dev/null || true
-                        fi
-                    fi
-                    rmdir "$_sr_reap_dir" 2>/dev/null || true
-                    continue
-                else
-                    _sr_saw_reap=1
-                    if [ "$_sr_reap_age" -ge 5 ]; then
-                        rmdir "$_sr_reap_dir" 2>/dev/null || true
-                        _sr_reap_age=0
-                        continue
-                    fi
-                fi
-            fi
-        elif [ -d "$_sr_lock_dir" ]; then
-            _sr_saw_empty=1
-            if [ "$_sr_empty_age" -ge 5 ]; then
-                if mkdir "$_sr_reap_dir" 2>/dev/null; then
-                    _sr_reap_age=0
-                    if [ -d "$_sr_lock_dir" ] && [ ! -e "$_sr_lock_dir/pid" ]; then
+            if [ "$_sr_stale" = 1 ] && mkdir "$_sr_reap_dir" 2>/dev/null; then
+                _SR_REAPER_HELD=1
+                if [ -f "$_sr_lock_dir/pid" ] && [ ! -L "$_sr_lock_dir/pid" ]; then
+                    _sr_owner2=$(tr -d ' \t\r\n' < "$_sr_lock_dir/pid" 2>/dev/null || true)
+                    if [ "$_sr_owner2" = "$_sr_owner" ] && ! kill -0 "$_sr_owner2" 2>/dev/null; then
                         rm -rf "$_sr_lock_dir" 2>/dev/null || true
                     fi
-                    rmdir "$_sr_reap_dir" 2>/dev/null || true
-                    _sr_empty_age=0
-                    continue
-                else
-                    _sr_saw_reap=1
-                    if [ "$_sr_reap_age" -ge 5 ]; then
-                        rmdir "$_sr_reap_dir" 2>/dev/null || true
-                        _sr_reap_age=0
-                        continue
-                    fi
                 fi
+                rmdir "$_sr_reap_dir" 2>/dev/null || true
+                _SR_REAPER_HELD=0
+                if [ ! -e "$_sr_lock_dir" ]; then continue; fi
             fi
         fi
-
+        # An empty/unpublished owner can be a live process delayed after mkdir.
+        # Age alone cannot justify removing either the lock or its reaper marker.
         if [ "$_sr_tries" -ge 30 ]; then
             return 1
         fi
         if sr_sleep_tick; then
-            _sr_step=1
+            _sr_tries=$((_sr_tries + 1))
         else
-            _sr_step=10
-        fi
-        _sr_tries=$((_sr_tries + _sr_step))
-        if [ "$_sr_saw_empty" = "1" ]; then
-            _sr_empty_age=$((_sr_empty_age + _sr_step))
-        else
-            _sr_empty_age=0
-        fi
-        if [ "$_sr_saw_reap" = "1" ]; then
-            _sr_reap_age=$((_sr_reap_age + _sr_step))
-        else
-            _sr_reap_age=0
+            _sr_tries=$((_sr_tries + 10))
         fi
     done
 }
 
 sr_lock_release() {
+    if [ "$_SR_REAPER_HELD" = 1 ]; then
+        rmdir "$STATE/.ctl.lock.reap" 2>/dev/null || true
+        _SR_REAPER_HELD=0
+    fi
     [ "$_SR_CTL_LOCK_HELD" = "1" ] || return 0
     if [ "$_SR_LOCK_MODE" = "flock" ]; then
         _sr_run_flock -u 9 2>/dev/null || true
@@ -543,7 +608,7 @@ sr_lock_release() {
         _sr_lock_dir="$STATE/.ctl.lock"
         if [ -r "$_sr_lock_dir/pid" ] && [ ! -L "$_sr_lock_dir/pid" ]; then
             _sr_holder=$(tr -d ' \t\r\n' < "$_sr_lock_dir/pid" 2>/dev/null || true)
-            if [ "$_sr_holder" = "$$" ]; then
+            if [ "$_sr_holder" = "$_SR_CTL_LOCK_OWNER" ]; then
                 rm -rf "$_sr_lock_dir" 2>/dev/null || true
             fi
         fi
@@ -665,6 +730,34 @@ sr_read_config_val() {
             \"*\") _sr_val=${_sr_val#\"}; _sr_val=${_sr_val%\"} ;;
             \'*\') _sr_val=${_sr_val#\'}; _sr_val=${_sr_val%\'} ;;
         esac
+        # Like parse_config_str, keep the last valid value, not the last line.
+        case "$_sr_key" in
+            MODE)
+                _sr_val=$(sr_to_lower "$_sr_val")
+                case "$_sr_val" in whitelist|blacklist) : ;; *) continue ;; esac
+                ;;
+            DELAY_MS)
+                _sr_val=$(sr_parse_delay_ms "$_sr_val") || continue
+                ;;
+            SKIP_ACTIVE_AUDIO|ALLOW_SYSTEM_APPS|PURGE_ON_UNINSTALL)
+                _sr_val=${_sr_val#"${_sr_val%%[![:space:]]*}"}
+                _sr_val=${_sr_val%"${_sr_val##*[![:space:]]}"}
+                _sr_val=$(sr_to_lower "$_sr_val")
+                case "$_sr_val" in
+                    true|1|yes|on) _sr_val=true ;;
+                    false|0|no|off) _sr_val=false ;;
+                    *) continue ;;
+                esac
+                ;;
+            LOG_LEVEL)
+                _sr_val=$(sr_to_lower "$_sr_val")
+                case "$_sr_val" in
+                    warning) _sr_val=warn ;;
+                    warn|info|debug) : ;;
+                    *) continue ;;
+                esac
+                ;;
+        esac
         if [ -n "$_sr_val" ]; then
             _sr_found_val=$_sr_val
         fi
@@ -750,6 +843,9 @@ sr_list_add() {
     _sr_tmp=$(sr_mktemp_file "$_sr_dir" ".${_sr_base}.tmp") || return 1
     if [ -r "$_sr_file" ]; then
         cp "$_sr_file" "$_sr_tmp" 2>/dev/null || { rm -f "$_sr_tmp" 2>/dev/null || true; return 1; }
+    fi
+    if [ -s "$_sr_tmp" ] && [ -n "$(tail -c 1 "$_sr_tmp")" ]; then
+        printf '\n' >> "$_sr_tmp" || { rm -f "$_sr_tmp" 2>/dev/null || true; return 1; }
     fi
     printf '%s\n' "$_sr_target" >> "$_sr_tmp" || { rm -f "$_sr_tmp" 2>/dev/null || true; return 1; }
     chmod 600 "$_sr_tmp" 2>/dev/null || true

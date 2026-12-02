@@ -128,6 +128,11 @@ test('package validator, core-protection check, and buildCommand allowlist rejec
 
   assert.match(buildCommand('status'), /control\.sh status$/);
   assert.match(buildCommand('toggle-pause'), /control\.sh toggle-pause$/);
+  assert.match(buildCommand('set-paused', ['true']), /control\.sh set-paused true$/);
+  assert.match(buildCommand('set-paused', [false]), /control\.sh set-paused false$/);
+  assert.throws(() => buildCommand('set-paused', []));
+  assert.throws(() => buildCommand('set-paused', ['maybe']));
+  assert.throws(() => buildCommand('set-paused', ['false', 'true']));
   assert.match(buildCommand('set-config', ['MODE', 'blacklist']), /set-config MODE blacklist$/);
   assert.match(buildCommand('set-config', ['DELAY_MS', '1500']), /set-config DELAY_MS 1500$/);
   assert.match(buildCommand('list-toggle', ['whitelist', 'com.tencent.mm']), /list-toggle whitelist com\.tencent\.mm$/);
@@ -148,6 +153,10 @@ test('package validator, core-protection check, and buildCommand allowlist rejec
   assert.equal(getAppIconUrl('com.bad;rm'), '');
   assert.equal(getAppIconUrl(''), '');
 
+  for (const ms of ['0100', '00100', '000100', '100.0', '1e3', '+100', ' 100', '100 ']) {
+    assert.throws(() => buildCommand('set-config', ['DELAY_MS', ms]));
+  }
+  assert.match(buildCommand('set-config', ['DELAY_MS', '1234']), /set-config DELAY_MS 1234$/);
   assert.throws(() => buildCommand('set-config', ['DELAY_MS', '50']));
   assert.throws(() => buildCommand('set-config', ['DELAY_MS', '99999']));
   assert.throws(() => buildCommand('set-config', ['MODE', 'invalid']));
@@ -223,6 +232,35 @@ test('validateStatus, validateApps, and createApiClient enforce schema, FIFO ser
   const p3 = await fifoClient('status');
   assert.equal(p3.ok, true);
   assert.equal(maxConcurrent, 1);
+});
+
+test('a bridge that never settles keeps FIFO closed and explains recovery without implying refresh can release it', async () => {
+  const calls = [];
+  const neverSettlingClient = createApiClient(
+    command => {
+      calls.push(command);
+      return new Promise(() => {});
+    },
+    () => true,
+    { timeoutMs: 20 },
+  );
+
+  const results = await Promise.allSettled([
+    neverSettlingClient('clear-logs'),
+    neverSettlingClient('status'),
+  ]);
+  assert.equal(results[0].status, 'rejected');
+  assert.equal(results[1].status, 'rejected');
+  assert.match(results[0].reason.message, /响应超时.*后台执行尚未确认结束.*重新打开 WebUI/);
+  assert.match(results[1].reason.message, /等待超时.*本次操作未执行.*重新打开 WebUI/);
+  for (const result of results) {
+    assert.doesNotMatch(result.reason.message, /点击刷新重试/);
+  }
+
+  // Another refresh after both deadlines must not launch alongside the unresolved command.
+  await assert.rejects(() => neverSettlingClient('status'), /本次操作未执行/);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0], /control\.sh clear-logs$/);
 });
 
 test('enrichAppLabels and enrichAppMeta chunk asynchronously, skip cached items, and recover from failing slices', async () => {
@@ -680,19 +718,19 @@ test('mountApp end-to-end renders status/apps and handles pause, list toggle, an
     calls.push([cmd, ...args]);
     if (cmd === 'status') return structuredClone(statusData);
     if (cmd === 'apps') return structuredClone(appsData);
-    if (cmd === 'toggle-pause') {
-      statusData.daemon.paused = !statusData.daemon.paused;
+    if (cmd === 'set-paused') {
+      statusData.daemon.paused = args[0] === 'true';
       return { ok: true, message: statusData.daemon.paused ? '已暂停划卡自动强停' : '已恢复划卡自动强停' };
     }
-    if (cmd === 'list-toggle') {
+    if (cmd === 'list-add' || cmd === 'list-remove') {
       const target = appsData.apps.find(a => a.pkg === args[1]);
       if (target) {
         if (args[0] === 'whitelist') {
-          target.whitelisted = !target.whitelisted;
+          target.whitelisted = cmd === 'list-add';
           if (target.whitelisted && !statusData.whitelist.includes(args[1])) statusData.whitelist.push(args[1]);
           if (!target.whitelisted) statusData.whitelist = statusData.whitelist.filter(p => p !== args[1]);
         } else {
-          target.blacklisted = !target.blacklisted;
+          target.blacklisted = cmd === 'list-add';
           if (target.blacklisted && !statusData.blacklist.includes(args[1])) statusData.blacklist.push(args[1]);
           if (!target.blacklisted) statusData.blacklist = statusData.blacklist.filter(p => p !== args[1]);
         }
@@ -946,7 +984,7 @@ test('MODE=whitelist + ALLOW_SYSTEM_APPS=true auto-reveals system apps, routes b
     assert.equal(sysSwitch.disabled, false);
     sysSwitch.click();
     await new Promise(r => setTimeout(r, 25));
-    assert.ok(calls.some(c => c[0] === 'list-toggle' && c[1] === 'blacklist' && c[2] === 'com.vendor.sysbloat'));
+    assert.ok(calls.some(c => c[0] === 'list-add' && c[1] === 'blacklist' && c[2] === 'com.vendor.sysbloat'));
     assert.ok(statusData.blacklist.includes('com.vendor.sysbloat'));
 
     // Trapped core-protected item already in whitelist.txt remains removable via list-remove
@@ -1060,5 +1098,143 @@ test('disabled/stopped daemon guards, visibilitychange resync, and matchMedia th
   } finally {
     if (prevWindow === undefined) delete globalThis.window;
     else globalThis.window = prevWindow;
+  }
+});
+
+async function waitForUi(predicate, message) {
+  const deadline = Date.now() + 1500;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error(message || 'UI did not settle');
+    await new Promise(resolve => setTimeout(resolve, 2));
+  }
+}
+
+test('late successful writes remain idempotent when the user retries stale list and pause controls', async () => {
+  const doc = createFakeDoc();
+  const status = makeValidStatus({ whitelist: [] });
+  const apps = makeValidApps();
+  const mutations = [];
+  let nextDelay = null;
+  let releasePending = () => {};
+  const deferNext = command => {
+    let started;
+    const entered = new Promise(resolve => { started = resolve; });
+    const gate = new Promise(resolve => { releasePending = resolve; });
+    nextDelay = { command, gate, started };
+    return { entered, release: releasePending };
+  };
+  const api = createApiClient(async shell => {
+    const [command, ...args] = shell.split(' ').slice(2);
+    if (command === 'status') return { errno: 0, stdout: JSON.stringify(status) };
+    if (command === 'apps') return { errno: 0, stdout: JSON.stringify(apps) };
+    mutations.push([command, ...args]);
+    if (command === 'list-add' || command === 'list-remove') {
+      const [list, pkg] = args;
+      status[list] = status[list].filter(value => value !== pkg);
+      if (command === 'list-add') status[list].push(pkg);
+    } else if (command === 'set-paused') {
+      status.daemon.paused = args[0] === 'true';
+    } else {
+      throw new Error(`Unexpected mutation: ${command}`);
+    }
+    const delayed = nextDelay;
+    if (delayed?.command === command) {
+      nextDelay = null;
+      delayed.started();
+      await delayed.gate;
+    }
+    return { errno: 0, stdout: JSON.stringify({ ok: true }) };
+  }, () => true, { timeoutMs: 40 });
+  const ui = mountApp(doc, api, { autoPollMs: 0 });
+  const getSwitch = () => doc.querySelectorAll('.switch[data-pkg="com.example.game"]')[0];
+  try {
+    await waitForUi(() => getSwitch() && !getSwitch().disabled);
+    for (const command of ['list-add', 'list-remove', 'set-paused']) {
+      const pending = deferNext(command);
+      const button = command === 'set-paused' ? doc.getElementById('btn-pause') : getSwitch();
+      const before = mutations.length;
+      button.click();
+      await pending.entered;
+      await waitForUi(() => !button.disabled && /超时/.test(doc.getElementById('error-banner').textContent));
+      button.click();
+      // The timed-out executor is still serialized, even though the UI can retry.
+      assert.equal(mutations.length, before + 1);
+      pending.release();
+      await waitForUi(() => mutations.length === before + 2 && !doc.getElementById('refresh').disabled);
+      assert.equal(mutations[before][0], command);
+      assert.deepEqual(mutations[before + 1], mutations[before]);
+      if (command === 'set-paused') {
+        assert.equal(status.daemon.paused, true);
+        assert.equal(doc.getElementById('daemon-status').textContent, '监听已暂停');
+      } else {
+        const selected = command === 'list-add';
+        assert.equal(status.whitelist.includes('com.example.game'), selected);
+        assert.equal(getSwitch().getAttribute('aria-checked'), String(selected));
+      }
+    }
+  } finally {
+    releasePending();
+    ui.destroy();
+  }
+});
+
+test('explicit refresh updates package metadata while ordinary list edits reuse and prune the cache', async () => {
+  const previousKsu = globalThis.ksu;
+  const doc = createFakeDoc();
+  const status = makeValidStatus({ whitelist: [] });
+  const apps = makeValidApps();
+  const queried = [];
+  let version = '1';
+  globalThis.ksu = {
+    getPackagesInfo(json) {
+      const packages = JSON.parse(json);
+      queried.push(...packages);
+      return JSON.stringify(packages.map(packageName => ({
+        packageName, appLabel: `Label ${version}`, versionName: version, uid: 10000 + Number(version),
+      })));
+    },
+  };
+  const api = async (command, ...args) => {
+    if (command === 'status') return structuredClone(status);
+    if (command === 'apps') return structuredClone(apps);
+    if (command === 'list-add') status[args[0]].push(args[1]);
+    return { ok: true };
+  };
+  const ui = mountApp(doc, api, { autoPollMs: 0 });
+  const gameSwitch = () => doc.querySelectorAll('.switch[data-pkg="com.example.game"]')[0];
+  const cardFor = pkg => doc.getElementById('apps-list').querySelectorAll('.app-card').find(card => card.dataset.pkg === pkg);
+  try {
+    await waitForUi(() => !doc.getElementById('refresh').disabled && cardFor('com.example.game')?.textContent.includes('Label 1'));
+    const initialQueries = queried.length;
+    gameSwitch().click();
+    await waitForUi(() => !doc.getElementById('refresh').disabled && gameSwitch().getAttribute('aria-checked') === 'true');
+    assert.equal(queried.length, initialQueries);
+
+    version = '2';
+    doc.getElementById('reload-apps').click();
+    await waitForUi(() => !doc.getElementById('refresh').disabled && cardFor('com.example.game')?.textContent.includes('Label 2'));
+    assert.equal(queried.length, initialQueries * 2);
+    assert.match(cardFor('com.example.game').textContent, /v2.*UID 10002/);
+
+    version = '3';
+    doc.getElementById('refresh').click();
+    await waitForUi(() => !doc.getElementById('refresh').disabled && cardFor('com.example.game')?.textContent.includes('Label 3'));
+    assert.equal(queried.length, initialQueries * 3);
+
+    const removed = apps.apps.find(app => app.pkg === 'com.tencent.mm');
+    apps.apps = apps.apps.filter(app => app !== removed);
+    await ui.syncStatus({ withApps: true });
+    assert.equal(cardFor('com.tencent.mm'), undefined);
+    const beforeReturn = queried.length;
+    version = '4';
+    apps.apps.push(removed);
+    await ui.syncStatus({ withApps: true });
+    await waitForUi(() => cardFor('com.tencent.mm')?.textContent.includes('Label 4'));
+    assert.equal(queried.length, beforeReturn + 1);
+    assert.match(cardFor('com.example.game').textContent, /Label 3/);
+  } finally {
+    ui.destroy();
+    if (previousKsu === undefined) delete globalThis.ksu;
+    else globalThis.ksu = previousKsu;
   }
 });

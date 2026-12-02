@@ -27,7 +27,7 @@ fi
         if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ]; then
             exit 0
         fi
-        if [ "$($GETPROP_CMD sys.boot_completed 2>/dev/null)" = "1" ]; then
+        if [ "$(sr_run_query 2 "$GETPROP_CMD" sys.boot_completed 2>/dev/null)" = "1" ]; then
             _sr_boot_ok=1
             break
         fi
@@ -46,9 +46,18 @@ fi
 
     sr_ensure_state_dir || exit 1
 
+    sr_lock_acquire || exit 1
+    if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ]; then
+        sr_lock_release
+        exit 0
+    fi
     if sr_daemon_alive; then
+        sr_lock_release
         exit 0
     fi
 
     sr_start_daemon_bg
+    _sr_start_result=$?
+    sr_lock_release
+    exit "$_sr_start_result"
 } </dev/null >/dev/null 2>&1 &

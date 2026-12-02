@@ -204,6 +204,12 @@ emit_status() {
     printf ']}\n'
 }
 
+ensure_protection_query() {
+    _sr_magisk_status=0
+    sr_detect_hidden_magisk >/dev/null 2>&1 || _sr_magisk_status=$?
+    [ "$_sr_magisk_status" -ne 2 ] || fail_json "Root 管理器保护查询失败或超时，请稍后重试"
+}
+
 emit_apps() {
     _mode=$(sr_to_lower "$(sr_read_config_val MODE whitelist)")
     case "$_mode" in whitelist|blacklist) : ;; *) _mode=whitelist ;; esac
@@ -211,14 +217,14 @@ emit_apps() {
 
     _launcher=$(sr_read_state_field protectedLauncher "")
     _imes_raw=$(emit_imes_json)
-    sr_detect_hidden_magisk >/dev/null 2>&1 || true
+    ensure_protection_query
 
     _wl_lines=$(sr_list_entries "$STATE/whitelist.txt")
     _bl_lines=$(sr_list_entries "$STATE/blacklist.txt")
     _wl_pad="|$(printf '%s\n' "$_wl_lines" | tr '\n' '|')|"
     _bl_pad="|$(printf '%s\n' "$_bl_lines" | tr '\n' '|')|"
-    _tp_raw=$("$PM_CMD" list packages -3 2>/dev/null || true)
-    _all_raw=$("$PM_CMD" list packages 2>/dev/null || true)
+    _tp_raw=$(sr_run_query 4 "$PM_CMD" list packages -3 2>/dev/null) || fail_json "第三方应用查询失败或超时，请稍后重试"
+    _all_raw=$(sr_run_query 4 "$PM_CMD" list packages 2>/dev/null) || fail_json "应用列表查询失败或超时，请稍后重试"
     _tp_pad="|$(printf '%s\n' "$_tp_raw" | sed -n 's/^package://p' | tr -d '\r' | tr '\n' '|')|"
 
     printf '{"ok":true,"mode":'
@@ -274,16 +280,29 @@ case "$CMD" in
         [ "$#" -eq 1 ] || fail_json "参数数量错误"
         emit_apps
         ;;
-    toggle-pause)
-        [ "$#" -eq 1 ] || fail_json "参数数量错误"
+    toggle-pause|set-paused)
+        if [ "$CMD" = set-paused ]; then
+            [ "$#" -eq 2 ] || fail_json "参数数量错误"
+            case "$2" in true|false) _pause_target=$2 ;; *) fail_json "暂停状态必须为 true 或 false" ;; esac
+        else
+            [ "$#" -eq 1 ] || fail_json "参数数量错误"
+            _pause_target=toggle
+        fi
         if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ]; then
             fail_json "模块已禁用或待卸载"
         fi
         sr_daemon_alive || fail_json "守护进程未运行，请先启动守护进程"
         sr_lock_acquire || fail_json "配置锁忙，请重试"
+        if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ]; then
+            sr_lock_release
+            fail_json "模块已禁用或待卸载"
+        fi
         sr_daemon_alive || { sr_lock_release; fail_json "守护进程未运行，请先启动守护进程"; }
-        if [ -f "$STATE/paused" ]; then
-            rm -f "$STATE/paused"
+        if [ "$_pause_target" = toggle ]; then
+            if [ -f "$STATE/paused" ]; then _pause_target=false; else _pause_target=true; fi
+        fi
+        if [ "$_pause_target" = false ]; then
+            rm -f "$STATE/paused" || { sr_lock_release; fail_json "清除暂停状态失败"; }
             sr_signal_daemon HUP 2>/dev/null || true
             sr_lock_release
             ok_json "已恢复划卡自动强停"
@@ -320,7 +339,7 @@ case "$CMD" in
             fail_json "模块已禁用或待卸载"
         fi
         sr_lock_acquire || fail_json "配置锁忙，请重试"
-        sr_stop_daemon
+        sr_stop_daemon || { sr_lock_release; fail_json "停止守护进程失败"; }
         if sr_start_daemon_bg; then
             sr_lock_release
             ok_json "守护进程已重启"
@@ -338,7 +357,10 @@ case "$CMD" in
                 case "$_val" in whitelist|blacklist) : ;; *) fail_json "MODE 必须为 whitelist 或 blacklist" ;; esac
                 ;;
             DELAY_MS)
-                case "$_val" in ''|*[!0-9]*) fail_json "DELAY_MS 必须为整数" ;; esac
+                case "$_val" in ''|*[!0-9]*|0*) fail_json "DELAY_MS 必须为无前导零的十进制整数" ;; esac
+                if [ "${#_val}" -lt 3 ] || [ "${#_val}" -gt 5 ]; then
+                    fail_json "DELAY_MS 范围须在 100–30000 毫秒之间"
+                fi
                 if [ "$_val" -lt 100 ] || [ "$_val" -gt 30000 ]; then
                     fail_json "DELAY_MS 范围须在 100–30000 毫秒之间"
                 fi
@@ -377,6 +399,7 @@ case "$CMD" in
                     sr_list_remove "$_list_file" "$_pkg" || { sr_lock_release; fail_json "更新名单失败"; }
                     _msg="已从 ${_list_name} 移除 ${_pkg}"
                 else
+                    ensure_protection_query
                     if sr_is_core_protected "$_pkg" || is_dynamically_protected "$_pkg"; then
                         sr_lock_release
                         fail_json "受保护的系统核心、桌面、输入法或 Root 管理器不可加入名单"
@@ -386,6 +409,7 @@ case "$CMD" in
                 fi
                 ;;
             list-add)
+                ensure_protection_query
                 if sr_is_core_protected "$_pkg" || is_dynamically_protected "$_pkg"; then
                     sr_lock_release
                     fail_json "受保护的系统核心、桌面、输入法或 Root 管理器不可加入名单"
@@ -405,9 +429,8 @@ case "$CMD" in
     clear-logs)
         [ "$#" -eq 1 ] || fail_json "参数数量错误"
         sr_lock_acquire || fail_json "日志锁忙，请重试"
-        if _sr_has_flock; then
-            sr_io_lock_acquire || { sr_lock_release; fail_json "日志锁忙，请重试"; }
-        fi
+        _sr_has_flock || { sr_lock_release; fail_json "缺少支持文件描述符的 flock，无法安全清空日志"; }
+        sr_io_lock_acquire || { sr_lock_release; fail_json "日志锁忙，请重试"; }
         if ! sr_atomic_write_text "$STATE/swipereaper.log" "" 600 || ! sr_atomic_write_text "$STATE/history.tsv" "" 600; then
             sr_io_lock_release
             sr_lock_release
@@ -433,6 +456,6 @@ case "$CMD" in
         ok_json "已恢复默认策略配置"
         ;;
     *)
-        fail_json "支持的命令: status | apps | toggle-pause | start-daemon | restart-daemon | set-config | list-toggle | list-add | list-remove | clear-logs | reset-config"
+        fail_json "支持的命令: status | apps | toggle-pause | set-paused | start-daemon | restart-daemon | set-config | list-toggle | list-add | list-remove | clear-logs | reset-config"
         ;;
 esac

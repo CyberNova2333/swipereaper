@@ -321,7 +321,7 @@ export function resolveAppRowState(app, mode, allowSys, lockedUi) {
   const locked = Boolean(app.coreProtected || app.defaultLauncher || app.activeIme);
   let listKey = mode;
   let checked = mode === 'whitelist' ? Boolean(app.whitelisted) : Boolean(app.blacklisted);
-  let actionMode = 'toggle';
+  let actionMode = checked ? 'remove' : 'add';
   let switchDisabled = lockedUi;
   let ariaLabel = '';
 
@@ -329,7 +329,7 @@ export function resolveAppRowState(app, mode, allowSys, lockedUi) {
     if (app.thirdParty) {
       listKey = 'whitelist';
       checked = Boolean(app.whitelisted);
-      actionMode = checked && locked ? 'remove' : 'toggle';
+      actionMode = checked ? 'remove' : 'add';
       switchDisabled = lockedUi || (!checked && locked);
       ariaLabel = `${checked ? '移出' : '加入'}白名单 ${app.pkg}`;
     } else if (app.whitelisted) {
@@ -342,14 +342,14 @@ export function resolveAppRowState(app, mode, allowSys, lockedUi) {
     } else {
       listKey = 'blacklist';
       checked = Boolean(app.blacklisted);
-      actionMode = checked && locked ? 'remove' : 'toggle';
+      actionMode = checked ? 'remove' : 'add';
       switchDisabled = lockedUi || (locked ? !checked : (!allowSys && !checked));
       ariaLabel = `${checked ? '移出' : '加入'}系统强停黑名单 ${app.pkg}`;
     }
   } else {
     listKey = 'blacklist';
     checked = Boolean(app.blacklisted);
-    actionMode = checked && locked ? 'remove' : 'toggle';
+    actionMode = checked ? 'remove' : 'add';
     switchDisabled = lockedUi || (!checked && locked);
     ariaLabel = `${checked ? '移出' : '加入'}黑名单 ${app.pkg}`;
   }
@@ -1192,7 +1192,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     });
   }
 
-  async function loadAppsList({ silent = false } = {}) {
+  async function loadAppsList({ silent = false, refreshMeta = false } = {}) {
     if (destroyed || state.appsLoading) return false;
     state.appsLoading = true;
     updateControlsAvailability();
@@ -1200,6 +1200,14 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
       const appsRes = await apiCall('apps');
       if (destroyed) return false;
       state.appsData = appsRes;
+      // Explicit refresh must observe upgraded/reinstalled packages; ordinary
+      // policy changes can reuse metadata while evicting packages no longer listed.
+      const listedPackages = new Set(appsRes.apps.map(app => app.pkg));
+      for (const cache of [state.appMeta, state.appLabels]) {
+        for (const pkg of cache.keys()) {
+          if (refreshMeta || !listedPackages.has(pkg)) cache.delete(pkg);
+        }
+      }
       state.lastAppsSig = '';
       renderApps(true);
       if (state.status) renderHistoryAndLogs(state.status);
@@ -1219,7 +1227,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     }
   }
 
-  async function syncStatus({ silent = false, withApps = false, throwOnError = false } = {}) {
+  async function syncStatus({ silent = false, withApps = false, refreshMeta = false, throwOnError = false } = {}) {
     if (destroyed || state.syncInFlight) return false;
     if (silent && (state.busy || state.appsLoading)) return false;
     state.syncInFlight = true;
@@ -1254,7 +1262,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
       updateControlsAvailability();
     }
     if (syncOk && withApps && !destroyed && !state.syncInFlight) {
-      const appsOk = await loadAppsList({ silent });
+      const appsOk = await loadAppsList({ silent, refreshMeta });
       if (!appsOk && throwOnError && !state.appsData) {
         throw new Error('刷新应用列表失败');
       }
@@ -1317,14 +1325,14 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     });
   }
 
-  els.refreshBtn.addEventListener('click', () => syncStatus({ withApps: true }));
+  els.refreshBtn.addEventListener('click', () => syncStatus({ withApps: true, refreshMeta: true }));
   els.reloadAppsBtn.addEventListener('click', () => {
     setMenuOpen(false);
-    loadAppsList({ silent: false });
+    loadAppsList({ silent: false, refreshMeta: true });
   });
   els.btnStart.addEventListener('click', () => runAction(() => apiCall('start-daemon'), '守护进程已启动'));
   els.btnPause.addEventListener('click', () =>
-    runAction(() => apiCall('toggle-pause'), res => res?.message || '已切换监听状态'),
+    runAction(() => apiCall('set-paused', String(!state.status?.daemon?.paused)), res => res?.message || '已更新监听状态'),
   );
   els.btnRestartDaemon.addEventListener('click', () => runAction(() => apiCall('restart-daemon'), '守护进程已重启'));
 
@@ -1470,7 +1478,9 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     }
     const pkg = sw.dataset.pkg;
     const listKey = sw.dataset.listKey || 'whitelist';
-    const cmd = sw.dataset.actionMode === 'remove' ? 'list-remove' : 'list-toggle';
+    // Send the displayed target state, so a late successful command cannot be
+    // reversed when the user retries after an ambiguous bridge timeout.
+    const cmd = sw.dataset.actionMode === 'remove' ? 'list-remove' : 'list-add';
     if (!pkg) return;
     runAction(() => apiCall(cmd, listKey, pkg), `已更新 ${pkg}`, true);
   });
