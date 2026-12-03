@@ -24,11 +24,11 @@ import {
   filterLogs,
   formatClock,
   formatOutcome,
-  mountApp,
   parseColorLuminance,
   reconcileAppsWithStatus,
   resolveEffectiveTheme,
 } from '../module/webroot/app.mjs';
+import { mountNativeApp as mountApp } from '../module/webroot/native-entry.mjs';
 
 function makeValidStatus(overrides = {}) {
   const data = {

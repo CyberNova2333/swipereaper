@@ -12,6 +12,7 @@ SwipeReaper 是一个运行在已获取 Root 权限 Android 设备上的轻量�
 | 定位核心源码目录与改动入口 | [第一方代码责任地图](code-map.md) | 按行为域快速定位 Rust 守护进程、Root 模块脚本、WebUI 与测试文件的具体位置 |
 | 深入理解事件流解析与安全护栏 | [事件流鉴权、防抖与保护机制](modules/event-stream-and-guard.md) | 理解多 ROM 划卡识别、`TaskMap` 淘汰策略、多用户隔离与 Android 10–16 音频豁免细节 |
 | 掌握模块生命周期与 WebUI 联动 | [Root 生命周期脚本与 WebUI 桥接](modules/module-lifecycle-and-webui.md) | 了解 Magisk/KSU/APatch 安装启动、文件锁协同、前端请求串行化与黑白名单路由规则 |
+| 体验并发布纯静态样例界面 | [公开交互演示与原生模块的边界](modules/public-demo.md) | 区分两种入口，复现构建/浏览器验收，核对固定源码、摘要和原模块打包门禁 |
 | 核查本指南的证据来源与边界 | [源码证据台账](references/source-evidence.md) 与 [可读性审查记录](references/quality-review.md) | 核对每条结论对应的源码、单测依据、未实机覆盖范围与潜在反证检查点 |
 | 核查本轮循环审查结果 | [2026-12-03 安全与可靠性审查](modules/security-and-reliability-review-2026-12-03.md) | 查看 12 类确认问题、复审补漏、修复前后证据、可复跑命令和验证限制 |
 | 快速查阅项目内专有术语 | [项目术语表](glossary.md) | 分清白名单/黑名单、系统 UID 门禁、任务表与防抖取消等概念在本仓中的确切含义 |

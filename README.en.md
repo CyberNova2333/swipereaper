@@ -17,6 +17,12 @@ A lightweight, zero-polling Android root module (**Magisk / KernelSU / APatch**,
 
 ---
 
+## Browser Interaction Demo
+
+The public demo shares the native WebUI app-list, policy, and activity pages. Original fictional device data lets you search, apply drafts, pause sample state, view logs, and reset. Changes stay in page memory and disappear on reload. It does not connect to Android, execute root commands, or access real devices, files, or the clipboard. Native module installation and behavior remain separate.
+
+See the [demo build and publication guide](repo-docs/modules/public-demo.md) and [manual Pages workflow](https://github.com/CyberNova2333/swipereaper/actions/workflows/public-demo.yml). The initial deployment uses the actual default URL returned by GitHub Pages; a custom demo domain is not announced before its DNS and HTTPS are verified. Exact source identity, file digests, and project license texts accompany the static artifact.
+
 ## Architecture & Zero-Polling Design
 
 ```mermaid
@@ -50,6 +56,7 @@ flowchart TD
 
 - `daemon/`: Zero-dependency Rust 2021 native daemon (`swipereaperd`), compiled to stripped static `aarch64-linux-android` ELF.
 - `module/`: Module payload (`module.prop`, `skip_mount`, `META-INF/.../update-binary`, `customize.sh`, async bounded `service.sh`, `action.sh`, `uninstall.sh`, `control.sh`, `lib/common.sh`, `defaults/*`, and `webroot/`).
+- `public-demo/`: Original sample data and an in-memory adapter for the shared UI; excluded from the native ZIP.
 - `tests/`: Rust unit tests (`daemon/src/*.rs`), POSIX shell integration tests (`tests/shell_test.sh`), and Node WebUI tests (`tests/webui.test.mjs`).
 - `.github/workflows/`: Modular `checks.yml`, `release.yml`, and `sync-assets-licenses.yml`.
 - `build.sh` / `Makefile`: Local NDK cross-compilation and flashable ZIP packaging (`dist/SwipeReaper-v1.2.0.zip`).

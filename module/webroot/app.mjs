@@ -1,16 +1,13 @@
 import {
-  call as defaultCall,
   CONFIG_KEYS,
   validateConfig,
   validateConfigSnapshot,
   validateLists,
   validateListsSnapshot,
-  enrichAppMeta,
-  getAppIconUrl,
   isCoreProtectedPackage,
   isValidPackageName,
   yieldToUi,
-} from './api.mjs';
+} from './contract.mjs';
 
 const LOG_ALERT_RE = /(error|fail|failed|timeout|warn|警告|失败|异常|超时)/i;
 const LOG_ERROR_RE = /(error|fail|failed|失败|异常)/i;
@@ -396,23 +393,6 @@ function getAppMonogram(label, pkg) {
   return (letters.slice(0, 2) || source.slice(0, 2)).toUpperCase();
 }
 
-async function copyText(doc, text) {
-  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-    await navigator.clipboard.writeText(text);
-    return;
-  }
-  const area = doc.createElement('textarea');
-  area.value = text;
-  area.setAttribute('readonly', '');
-  area.style.position = 'fixed';
-  area.style.opacity = '0';
-  doc.body.appendChild(area);
-  area.select();
-  const ok = typeof doc.execCommand === 'function' ? doc.execCommand('copy') : false;
-  doc.body.removeChild(area);
-  if (!ok) throw new Error('剪贴板写入失败');
-}
-
 const DEFAULT_CONFIG = Object.freeze({
   mode: 'whitelist', delayMs: 800, skipActiveAudio: true,
   allowSystemApps: false, purgeOnUninstall: false, logLevel: 'info',
@@ -438,7 +418,11 @@ function inspectConfigDraft(draft, baseline) {
   }
 }
 
-export function mountApp(doc, apiCall = defaultCall, options = {}) {
+export function mountApp(doc, apiCall, options = {}) {
+  if (typeof apiCall !== 'function') throw new TypeError('An explicit UI client is required');
+  const enrichAppMeta = typeof options.appMetadata === 'function' ? options.appMetadata : async () => new Map();
+  const preferenceStorage = typeof options.preferenceStorage === 'function' ? options.preferenceStorage : () => null;
+  const presentMessage = typeof options.presentMessage === 'function' ? options.presentMessage : value => String(value);
   const autoPollMs = Number.isFinite(options.autoPollMs) ? options.autoPollMs : 15000;
   const nowFn = options.nowSec || (() => Math.floor(Date.now() / 1000));
 
@@ -614,8 +598,9 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
   function loadShowSystemPref() {
     if (state.hasExplicitShowSystemOpt) return;
     try {
-      if (typeof window !== 'undefined' && window.localStorage) {
-        const stored = window.localStorage.getItem(SHOW_SYSTEM_STORAGE_KEY);
+      const storage = preferenceStorage();
+      if (storage) {
+        const stored = storage.getItem(SHOW_SYSTEM_STORAGE_KEY);
         if (stored === '1' || stored === 'true') state.showSystemApps = true;
         else if (stored === '0' || stored === 'false') state.showSystemApps = false;
       }
@@ -626,8 +611,9 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
 
   function saveShowSystemPref(next) {
     try {
-      if (typeof window !== 'undefined' && window.localStorage) {
-        window.localStorage.setItem(SHOW_SYSTEM_STORAGE_KEY, next ? '1' : '0');
+      const storage = preferenceStorage();
+      if (storage) {
+        storage.setItem(SHOW_SYSTEM_STORAGE_KEY, next ? '1' : '0');
       }
     } catch {
       // Ignore storage failures.
@@ -676,8 +662,9 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
 
   function loadThemePref() {
     try {
-      if (typeof window !== 'undefined' && window.localStorage) {
-        const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+      const storage = preferenceStorage();
+      if (storage) {
+        const stored = storage.getItem(THEME_STORAGE_KEY);
         if (VALID_THEME_PREFS.has(stored)) state.themePref = stored;
       }
     } catch {
@@ -689,8 +676,9 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     if (!VALID_THEME_PREFS.has(next)) return;
     state.themePref = next;
     try {
-      if (typeof window !== 'undefined' && window.localStorage) {
-        window.localStorage.setItem(THEME_STORAGE_KEY, next);
+      const storage = preferenceStorage();
+      if (storage) {
+        storage.setItem(THEME_STORAGE_KEY, next);
       }
     } catch {
       // Ignore storage failures.
@@ -755,7 +743,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
   function showToast(message, tone = 'neutral') {
     if (!els.toast) return;
     clearTimeout(toastTimer);
-    els.toast.textContent = message;
+    els.toast.textContent = presentMessage(message);
     els.toast.dataset.tone = tone;
     els.toast.setAttribute('role', tone === 'error' ? 'alert' : 'status');
     els.toast.setAttribute('aria-live', tone === 'error' ? 'assertive' : 'polite');
@@ -782,6 +770,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
   }
 
   function setConfigNotice(message = '', tone = 'neutral') {
+    if (message) message = presentMessage(message);
     state.configNotice = message;
     state.configNoticeTone = tone;
     renderConfigActions();
@@ -790,11 +779,12 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
   function renderConfigActions() {
     const info = draftInfo();
     if (els.configDraftState) {
-      els.configDraftState.textContent = state.applyingConfig ? '正在保存配置…'
+      const message = state.applyingConfig ? '正在保存配置…'
         : !state.configBaseline ? '正在读取配置…'
           : state.configConflict ? '设备配置已变化，请刷新'
             : info.dirtyCount > 0 ? `${info.dirtyCount} 项未应用更改`
               : state.status?.configRevision !== state.baseConfigRevision ? '设备配置已变化，可刷新同步' : '配置与设备一致';
+      els.configDraftState.textContent = presentMessage(message);
     }
     if (els.configDraftHint) {
       els.configDraftHint.textContent = info.error || '策略修改先暂存，点击“应用更改”后保存。名单草稿独立保留；关闭页面会丢失未应用更改。';
@@ -879,6 +869,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
   }
 
   function setListsNotice(message = '', tone = 'neutral') {
+    if (message) message = presentMessage(message);
     state.listsNotice = message;
     state.listsNoticeTone = tone;
     renderListsActions();
@@ -926,11 +917,12 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
   function renderListsActions() {
     const info = listsInfo();
     if (els.listsDraftState) {
-      els.listsDraftState.textContent = state.applyingLists ? '正在保存名单…'
+      const message = state.applyingLists ? '正在保存名单…'
         : !state.listsBaseline ? '正在读取名单…'
           : info.error ? '名单超出批量编辑上限'
             : state.listsConflict ? '名单或工作模式已变化，请刷新'
               : info.dirtyCount > 0 ? `${info.dirtyCount} 项未应用更改` : '名单与设备一致';
+      els.listsDraftState.textContent = presentMessage(message);
     }
     if (els.listsDraftHint) {
       const mode = state.listsBaseline?.mode === 'blacklist' ? '黑名单' : '白名单';
@@ -1286,6 +1278,15 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     }
 
     els.btnPause.textContent = daemon.paused ? '恢复监听' : '暂停监听';
+    if (typeof options.describeStatus === 'function') {
+      const description = options.describeStatus(data);
+      for (const [key, element] of [
+        ['connection', els.connectionPill], ['title', els.daemonStatus],
+        ['message', els.daemonMessage], ['pauseAction', els.btnPause],
+      ]) {
+        if (typeof description?.[key] === 'string') element.textContent = description[key];
+      }
+    }
 
     if (daemon.running && daemon.pid > 0) {
       els.daemonPid.textContent = `PID ${daemon.pid}`;
@@ -1480,7 +1481,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     }
 
     const lockedUi = isListsEditingLocked();
-    const canLoadKsuIcons = typeof globalThis.ksu !== 'undefined';
+    const canLoadIcons = typeof options.appIconUrl === 'function';
     const frag = doc.createDocumentFragment();
     for (const app of limit) {
       const rowState = resolveAppRowState(app, mode, allowSys, lockedUi);
@@ -1498,8 +1499,8 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
       iconWrap.appendChild(
         createEl(doc, 'span', `app-icon-fallback icon-tone-${getPackageToneIndex(app.pkg)}`, getAppMonogram(label, app.pkg)),
       );
-      if (canLoadKsuIcons) {
-        const iconUrl = getAppIconUrl(app.pkg);
+      if (canLoadIcons) {
+        const iconUrl = options.appIconUrl(app.pkg);
         if (iconUrl) {
           const img = createEl(doc, 'img', 'app-icon-img');
           img.alt = '';
@@ -2099,8 +2100,9 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
       return;
     }
     try {
-      await copyText(doc, lines.join('\n'));
-      showToast(`已复制 ${lines.length} 条日志`, 'ok');
+      if (typeof options.showLogsText !== 'function') throw new Error('当前环境不支持日志文本操作');
+      const notice = await options.showLogsText(doc, lines.join('\n'));
+      showToast(typeof notice === 'string' ? notice : '已复制 ' + lines.length + ' 条日志', 'ok');
     } catch (err) {
       showToast(err?.message || '复制失败', 'error');
     }
@@ -2260,13 +2262,4 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
       }
     },
   };
-}
-
-if (typeof document !== 'undefined' && document.getElementById('panel-apps')) {
-  const bootstrap = () => mountApp(document);
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', bootstrap, { once: true });
-  } else {
-    bootstrap();
-  }
 }

@@ -20,7 +20,8 @@
     "Android NDK / Bionic Static ELF",
     "Magisk / KernelSU / APatch Root Module",
     "POSIX Shell (mksh / BusyBox)",
-    "Material Design 3 + Monet WebUI (Vanilla ESM)"
+    "Material Design 3 + Monet WebUI (Vanilla ESM)",
+    "Static WebUI Demo (Original In-Memory Samples)"
   ],
   "tags": [
     "android",
@@ -41,12 +42,14 @@
     "zh": [
       "零外部依赖纯 Rust 原生守护进程（arm64-v8a 静态剥离 ELF），通过 logcat -v threadtime,uid 源头过滤与 inotify/Condvar 阻塞等待实现零轮询极低开销",
       "严格多维防护：系统 UID 1000 事件鉴权、硬编码核心/Root 管理器/默认桌面/输入法保护、Android 10–16 音频会话豁免及多用户 (user_id, package) 隔离调度",
-      "全框架兼容脚本与 MD3 Monet WebUI：支持名单与策略分别暂存、页面底部统一应用、白名单/黑名单热重载、512KB 日志自动截断及一键打包 SwipeReaper-v1.2.0.zip"
+      "全框架兼容脚本与 MD3 Monet WebUI：支持名单与策略分别暂存、页面底部统一应用、白名单/黑名单热重载、512KB 日志自动截断及一键打包 SwipeReaper-v1.2.0.zip",
+      "共用真实 WebUI 的静态交互演示：原创样例、本页内存、刷新还原，不连接设备或执行 Root 命令"
     ],
     "en": [
       "Zero-dependency static arm64-v8a Rust daemon blocking on UID-filtered logcat events, inotify, and Condvar timers with zero polling overhead",
       "Defense-in-depth guards: system UID 1000 event validation, hardcoded core/root-manager/launcher/IME exemptions, Android 10–16 audio playback checks, and per-user (user_id, package) scheduling",
-      "Cross-framework Magisk / KernelSU / APatch module lifecycle scripts and a Material Design 3 Monet WebUI with independent list and policy drafts, explicit apply, live hot reload, and 512KB log rotation"
+      "Cross-framework Magisk / KernelSU / APatch module lifecycle scripts and a Material Design 3 Monet WebUI with independent list and policy drafts, explicit apply, live hot reload, and 512KB log rotation",
+      "Static interaction demo sharing the real WebUI, with original in-memory samples that reset on reload and never connect to devices or execute root commands"
     ]
   },
   "quickStart": [

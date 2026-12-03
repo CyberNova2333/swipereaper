@@ -153,6 +153,14 @@ class Fixture:
             assert archive.read("bin/swipereaperd").decode() == "swipereaperd v" + version + "\n"
             record = archive.read("licenses/build-toolchains.txt").decode()
             assert "module_version=" + version + "\n" in record
+            # Check the actual ZIP, including the separately injected native entry.
+            # The isolated compiler above is a fixture; WebUI bytes are real sources.
+            for relative in ("index.html", "native-entry.mjs", "app.mjs", "api.mjs",
+                             "contract.mjs", "style.css", "vendor/kernelsu.mjs"):
+                assert archive.read("webroot/" + relative) == (
+                    self.repo / "module/webroot" / relative).read_bytes(), relative
+            assert b'src="native-entry.mjs"' in archive.read("webroot/index.html")
+            assert not any(name.startswith("public-demo/") for name in archive.namelist())
 
     def assert_released_and_clean(self):
         with (self.repo / ".build.lock").open("a") as lock:

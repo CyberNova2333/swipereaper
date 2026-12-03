@@ -57,14 +57,28 @@
 
 | 重要代码 | 功能 | 关键符号 | 调用方 / 使用方 |
 | --- | --- | --- | --- |
-| `module/webroot/api.mjs` | 原生异步能力选择、FIFO 串行命令桥、快照校验、分批元信息/图标解析 | `buildCommand`, `createBridgeExecutor`, `createApiClient`, `validateStatusLite`, `validateActivity`, `validateListsSnapshot`, `yieldToUi`, `enrichAppMeta` | 被 `app.mjs` 导入并被 `tests/webui.test.mjs` 测试；缺少 spawn 时兼容 exec |
-| `module/webroot/app.mjs` | 三页签与独立名单/策略草稿、分别应用/刷新、Monet 极性探测、APP 卡片分页与系统显隐过滤 | `mountApp`, `applyConfigDraft`, `applyListsDraft`, `acceptStatus`, `reconcileAppsWithStatus`, `resolveAppRowState` | 由 `index.html` 加载运行 |
+| `module/webroot/api.mjs` | 原生异步能力选择、FIFO 串行命令桥、分批元信息/图标解析，并重导出纯校验 | `buildCommand`, `createBridgeExecutor`, `createApiClient`, `enrichAppMeta` | 仅由原生入口导入；缺少 spawn 时兼容 exec |
+| `module/webroot/contract.mjs` | 无原生能力的包名、快照、配置版本与结构校验、绘制让出 | `validateStatusLite`, `validateActivity`, `validateListsSnapshot`, `getConfigRevision`, `yieldToUi` | 原生 API、共用界面及公开样例共用 |
+| `module/webroot/native-entry.mjs` | 原生环境能力装配与 DOM 就绪自动启动 | `mountNativeApp`, `copyText` | 模块 HTML 入口；注入 API、元信息/图标、存储与剪贴板 |
+| `module/webroot/app.mjs` | 三页签与独立名单/策略草稿、分别应用/刷新、Monet 极性探测、APP 卡片分页与系统显隐过滤 | `mountApp`, `applyConfigDraft`, `applyListsDraft`, `acceptStatus`, `reconcileAppsWithStatus`, `resolveAppRowState` | 由原生或公开演示入口显式注入能力并挂载 |
 | `module/webroot/index.html` | 应用名单、记录和策略三页结构、各配置页底部操作条与严格 CSP（含 `ksu:` 图标） | `panel-apps`, `lists-actions`, `apps-options-menu`, `panel-policy`, `config-actions` | 宿主 WebUI 容器入口 |
 | `module/webroot/style.css` | MD3 色彩变量、Monet 兼容与 pre-`color-mix()` 回退样式 | `data-theme`, `data-monet` | 由 `index.html` 引入 |
 
-最近测试入口：`node --test tests/webui.test.mjs`。
+最近测试入口：`node --test tests/*.test.mjs`；原 WebUI 测试从 `mountNativeApp` 进入。
 
 ---
+
+## 公开静态演示与发布
+
+[公开演示指南](modules/public-demo.md)解释样例边界、对应源码与逐文件回执，公开页面不加载原生 API。
+
+| 重要代码 | 职责 | 实际使用方 |
+| --- | --- | --- |
+| `public-demo/client.mjs`, `entry.mjs`, `demo.css` | 原创样例、本页内存状态和演示入口；明确能力与文案 | 公开静态页面，与原生模块共享 `app.mjs` 和 `contract.mjs` |
+| `scripts/public-demo-files.mjs`, `build-public-demo.mjs` | 固定输入/输出清单、精确提交与脏状态检查、许可复制与原子构建 | 本地审阅和手动 Pages 工作流 |
+| `scripts/verify-public-demo.mjs` | 本地产物与固定 HTTPS 入口的身份、清单摘要和全部文件验证 | 构建后与发布后门禁 |
+| `scripts/check-public-demo-browser.mjs` | 实际桌面/触控/横屏输入，禁存储与原生能力探针，禁 JS 说明回退 | 注入固定 Playwright 工具的验收环境；不随站点分发 |
+| `.github/workflows/public-demo.yml` | `main` 手动固定源码构建；原完整 CI 成功后才准入部署，部署前检查 main | GitHub Pages；不替换原模块发行工作流 |
 
 ## `tests/`
 
@@ -76,6 +90,7 @@
 | `tests/control_latency_test.py` | 隔离慢尾读，验证轻量状态零日志读取、完整状态兼容与读取失败边界 | `Fixture`, `status-lite`, `activity` | 本地开发、CI 与 `make test`，可指定实际 Shell |
 | `tests/build_version_test.sh` | 8 组共享构建版本契约回归 | `sr_resolve_build_version`, `sr_check_module_prop` | 本地、三种 Shell 的 CI 校验与 `make test` |
 | `tests/build_pipeline_test.py` | 真实构建脚本的隔离工具链集成回归 | 并发版本、普通 Cargo 输出、失败/中断、仅守护构建与后续重试 | 本地、三种 Shell 的 CI 校验与 `make test`；无需 NDK/网络 |
+| `tests/public_demo.test.mjs` | 样例隔离/冲突与命令拒绝、确定性构建、篡改及脏产物拒绝 | `createDemoClient`, `buildPublicDemo`, `verifyDirectory` | 本地 `make test`、原 CI 与公开演示工作流 |
 | `tests/webui.test.mjs` | 前端白名单、spawn/FIFO/迟到重试、同步桥延迟、按需活动、元信息暂停续跑、草稿和模拟 DOM 交互 | `createFakeDoc`, `FakeElement`, 原生回调与同步 PM 夹具 | 本地开发、CI 与 `make test` |
 
 ---

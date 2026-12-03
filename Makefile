@@ -14,7 +14,7 @@ test:
 	python3 tests/control_latency_test.py sh
 	sh tests/build_version_test.sh
 	python3 tests/build_pipeline_test.py
-	node --test tests/webui.test.mjs
+	node --test tests/*.test.mjs
 
 lint:
 	shellcheck -s sh \

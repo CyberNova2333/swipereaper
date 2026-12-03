@@ -102,8 +102,8 @@ jobs:
           dash tests/build_version_test.sh
           busybox sh tests/build_version_test.sh
 
-      - name: 运行 WebUI 单元测试
-        run: node --test tests/webui.test.mjs
+      - name: 运行原生 WebUI 与公开样例单元测试
+        run: node --test tests/*.test.mjs
 
       - name: 校验并发构建与产物原子发布
         run: |
@@ -178,6 +178,15 @@ jobs:
           test -f "$ZIP_FILE"
           unzip -tq "$ZIP_FILE"
           unzip -l "$ZIP_FILE"
+          python3 - "$ZIP_FILE" <<'PY'
+          import pathlib, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              for relative in ('index.html', 'native-entry.mjs', 'app.mjs', 'api.mjs',
+                               'contract.mjs', 'style.css', 'vendor/kernelsu.mjs'):
+                  assert archive.read('webroot/' + relative) == pathlib.Path('module/webroot', relative).read_bytes(), relative
+              assert b'src="native-entry.mjs"' in archive.read('webroot/index.html')
+              assert not any(name.startswith('public-demo/') for name in archive.namelist())
+          PY
 
           TMP_BIN_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_BIN_DIR"' EXIT

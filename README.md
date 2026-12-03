@@ -17,6 +17,12 @@
 
 ---
 
+## 浏览器交互演示
+
+公开演示共用原生 WebUI 的应用名单、策略和记录页面，使用原创设备样例；搜索、草稿应用、暂停、日志和重置只改变本页内存，刷新后还原。页面不连接 Android、不执行 Root 命令，也不访问真实设备、文件或剪贴板。原生模块安装及其功能保持独立。
+
+构建与默认 GitHub Pages 发布入口见 [公开演示指南](repo-docs/modules/public-demo.md) 和 [手动发布工作流](https://github.com/CyberNova2333/swipereaper/actions/workflows/public-demo.yml)。未完成 DNS 与 HTTPS 核验前，不宣称专属演示域名已上线。完整来源、逐文件摘要及项目许可随静态产物提供。
+
 ## 核心架构与零轮询设计
 
 ```mermaid
@@ -65,7 +71,7 @@ swipereaper/
 │   ├── defaults/{config.conf,whitelist.txt,blacklist.txt}
 │   ├── lib/common.sh               # 跨框架 BusyBox 探测、flock/.ctl.lock、JSON 转义与原子配置读写
 │   ├── webroot/                    # Material Design 3 + KernelSU Monet WebUI
-│   │   ├── {index.html,style.css,api.mjs,app.mjs}
+│   │   ├── {index.html,style.css,api.mjs,app.mjs,contract.mjs,native-entry.mjs}
 │   │   └── vendor/{kernelsu.mjs,LICENSE-kernelsu.txt,NOTICE.txt}
 │   ├── module.prop                 # id=swipereaper, version=v1.2.0
 │   ├── skip_mount                  # 跳过系统分区挂载
@@ -74,6 +80,7 @@ swipereaper/
 │   ├── action.sh                   # 一键切换监听运行/暂停并输出统计与最近记录
 │   ├── uninstall.sh                # 停止守护进程并清理运行态文件（可选清空配置）
 │   └── control.sh                  # WebUI 后端严格白名单 JSON CLI 桥接
+├── public-demo/                    # 原创样例、内存适配器与公开页面入口（不进入模块 ZIP）
 ├── tests/                          # Rust 单测 (daemon/src/*.rs)、Shell 集成测试与 WebUI 测试
 ├── repo-docs/                      # 中文仓库导读与源码证据映射
 ├── .github/workflows/              # checks.yml / release.yml / sync-assets-licenses.yml

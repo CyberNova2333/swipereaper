@@ -15,6 +15,10 @@
 
 Android 常用的 `mksh` 会把通过 `exec N>>file` 保留的描述符设为执行外部命令时关闭；因此合法的 FD `flock` 也可能收到 `EBADF`，不能只根据旧探测失败就判断设备缺少工具。`_sr_flock_exec` 在真正执行外部锁命令时显式导出固定 FD 7、8、9，能力探测、加锁与解锁共用同一路径。探测仍要求第二次独立打开同一文件后竞争失败，拒绝 no-op 和将数字当成路径的实现。真实 `mksh` 与 util-linux / toybox 的隔离回归已覆盖修复前失败、修复后互斥及解锁；这不等于用户手机验收，也不改变真正缺少 FD 锁时的保守拒绝行为。
 
+## 原生入口与共用界面
+
+模块 HTML 由 [native-entry.mjs](../../module/webroot/native-entry.mjs) 自动启动，它向 `mountApp` 显式注入原生 API、元信息、图标、宿主偏好存储和原剪贴板实现。`app.mjs` 仅依赖无设备能力的 [contract.mjs](../../module/webroot/contract.mjs)；`api.mjs` 继续重导出原校验符号，命令构造、FIFO 和原生端点仍留在原生层。公开网页采用单独的内存入口，不加载这些原生能力，见[公开演示边界](public-demo.md)。模块默认自动刷新及宿主 CSP 保持原行为。
+
 ## WebUI 白名单桥接与合法特性组合路由
 
 前端 [module/webroot/api.mjs](../../module/webroot/api.mjs) 调用 `/system/bin/sh /data/adb/modules/swipereaper/control.sh`，所有指令与参数在前端 `buildCommand` 与后端 `control.sh` 两侧实施严格对等校验（零 `eval`、禁止未引号展开、拒绝 `0x00–0x1F` 控制字符与注入符号）。`createBridgeExecutor` 在宿主提供原生 `spawn` 时优先使用它；缺少该能力才调用未修改的 [kernelsu.mjs](../../module/webroot/vendor/kernelsu.mjs) `exec`。已调用 `spawn` 后的失败不会通过另一接口重发命令，防止写入重复执行。
