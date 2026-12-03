@@ -411,6 +411,10 @@ case "$CMD" in
             fail_json "模块已禁用或待卸载"
         fi
         sr_lock_acquire || fail_json "配置锁忙，请重试"
+        if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ]; then
+            sr_lock_release
+            fail_json "模块已禁用或待卸载"
+        fi
         if sr_daemon_alive; then
             sr_lock_release
             ok_json "守护进程已在运行"
@@ -431,6 +435,10 @@ case "$CMD" in
             fail_json "模块已禁用或待卸载"
         fi
         sr_lock_acquire || fail_json "配置锁忙，请重试"
+        if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ]; then
+            sr_lock_release
+            fail_json "模块已禁用或待卸载"
+        fi
         sr_stop_daemon || { sr_lock_release; fail_json "停止守护进程失败"; }
         if sr_start_daemon_bg; then
             sr_lock_release
@@ -561,31 +569,36 @@ case "$CMD" in
             *) fail_json "名单类型必须为 whitelist 或 blacklist" ;;
         esac
         sr_valid_pkg "$_pkg" || fail_json "包名格式无效"
+        _sr_has_flock || fail_json "当前环境缺少 FD flock，无法安全修改名单" FLOCK_UNAVAILABLE
         sr_lock_acquire || fail_json "名单锁忙，请重试"
-        _msg="已更新"
-        case "$CMD" in
-            list-toggle)
-                if sr_list_contains "$_list_file" "$_pkg"; then
-                    sr_list_remove "$_list_file" "$_pkg" || { sr_lock_release; fail_json "更新名单失败"; }
-                    _msg="已从 ${_list_name} 移除 ${_pkg}"
-                else
-                    ensure_protection_query
-                    if sr_is_core_protected "$_pkg" || is_dynamically_protected "$_pkg"; then
-                        sr_lock_release
-                        fail_json "受保护的系统核心、桌面、输入法或 Root 管理器不可加入名单"
-                    fi
-                    sr_list_add "$_list_file" "$_pkg" || { sr_lock_release; fail_json "更新名单失败"; }
-                    _msg="已将 ${_pkg} 加入 ${_list_name}"
-                fi
-                ;;
+        _list_action=$CMD
+        if [ "$CMD" = list-toggle ]; then
+            # The control lock excludes every supported writer. Determine the
+            # action before the potentially slow protection query, then read
+            # the actual edit source again after taking the daemon's list lock.
+            _list_contains_status=0
+            sr_list_contains "$_list_file" "$_pkg" || _list_contains_status=$?
+            [ "$_list_contains_status" -ne 2 ] || { sr_lock_release; fail_json "读取名单失败"; }
+            if [ "$_list_contains_status" -eq 0 ]; then _list_action=list-remove; else _list_action=list-add; fi
+        fi
+        if [ "$_list_action" = list-add ]; then
+            ensure_protection_query
+            if sr_is_core_protected "$_pkg" || is_dynamically_protected "$_pkg"; then
+                sr_lock_release
+                fail_json "受保护的系统核心、桌面、输入法或 Root 管理器不可加入名单"
+            fi
+        fi
+        # Even a one-file edit must exclude a reader taking a two-file snapshot.
+        # Keep ctl -> lists ordering; no slow framework query runs under lists.
+        sr_lists_lock_acquire || { sr_lock_release; fail_json "名单读写锁忙，请重试"; }
+        case "$_list_action" in
             list-add)
-                ensure_protection_query
-                if sr_is_core_protected "$_pkg" || is_dynamically_protected "$_pkg"; then
-                    sr_lock_release
-                    fail_json "受保护的系统核心、桌面、输入法或 Root 管理器不可加入名单"
-                fi
                 sr_list_add "$_list_file" "$_pkg" || { sr_lock_release; fail_json "写入名单失败"; }
-                _msg="已添加 ${_pkg} 到 ${_list_name}"
+                if [ "$CMD" = list-toggle ]; then
+                    _msg="已将 ${_pkg} 加入 ${_list_name}"
+                else
+                    _msg="已添加 ${_pkg} 到 ${_list_name}"
+                fi
                 ;;
             list-remove)
                 sr_list_remove "$_list_file" "$_pkg" || { sr_lock_release; fail_json "移除失败"; }

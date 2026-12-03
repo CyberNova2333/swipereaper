@@ -29,6 +29,12 @@ sr_lock_acquire || {
     exit 1
 }
 
+if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ]; then
+    sr_lock_release
+    printf '%s\n' "模块当前处于禁用或待卸载状态，无法操作。"
+    exit 1
+fi
+
 if ! sr_daemon_alive; then
     printf '%s\n' "守护进程未运行，正在启动..."
     rm -f "$STATE/paused"

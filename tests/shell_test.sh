@@ -898,6 +898,361 @@ if grep -Fxq 'com.android.launcher3' "$STATE_DIR/whitelist.txt"; then
     exit 1
 fi
 
+echo "==> 7b. Test legacy list source validation, Unicode removal, and cached app protection"
+node - "$SR_TEST_SHELL" "$SR_TEST_SHELL_KIND" "$MOD_DIR" "$STATE_DIR" <<'JS'
+const fs = require('fs');
+const path = require('path');
+const assert = require('assert/strict');
+const { spawnSync } = require('child_process');
+const [shell, kind, mod, state] = process.argv.slice(2);
+const prefix = kind === 'busybox' ? ['sh'] : kind === 'posix' ? ['--posix'] : [];
+const common = path.join(mod, 'lib/common.sh');
+const original = fs.readFileSync(common, 'utf8');
+const black = path.join(state, 'blacklist.txt');
+const savedBlack = fs.readFileSync(black);
+const traces = ['legacy-notifications', 'protection-pids', 'protection-queries'];
+function resetTraces() {
+  for (const name of traces) fs.writeFileSync(path.join(state, name), '');
+}
+function lines(name) {
+  return fs.readFileSync(path.join(state, name), 'utf8').trim().split('\n').filter(Boolean);
+}
+function call(args, env = {}) {
+  const result = spawnSync(shell, [...prefix, path.join(mod, 'control.sh'), ...args], {
+    env: { ...process.env, ...env }, encoding: 'utf8', timeout: 15000,
+  });
+  assert.equal(result.error, undefined);
+  assert.equal(result.signal, null);
+  return { status: result.status, data: JSON.parse(result.stdout) };
+}
+function snapshot() {
+  const stat = fs.statSync(black, { bigint: true });
+  return { bytes: fs.readFileSync(black), ino: stat.ino, mtimeNs: stat.mtimeNs };
+}
+const instrumented = original
+  .replace('sr_detect_hidden_magisk() {', [
+    'sr_detect_hidden_magisk() {',
+    '    read -r _test_protection_pid _test_proc_rest < /proc/self/stat',
+    '    printf "%s\\n" "$_test_protection_pid" >> "$STATE/protection-pids"',
+  ].join('\n'))
+  .replace('sr_run_query() {', '_test_original_query() {') + [
+    '',
+    'sr_run_query() {',
+    '    [ "$2" != "$MAGISK_CMD" ] || printf "query\\n" >> "$STATE/protection-queries"',
+    '    _test_original_query "$@"',
+    '}',
+    'sr_signal_daemon() { printf "HUP\\n" >> "$STATE/legacy-notifications"; }',
+    'tr() {',
+    '    if [ "${TEST_LEGACY_PARTIAL:-0}" = 1 ] && [ "$1" = "\\000" ]; then',
+    '        printf "com.example.partial\\n"; return 1',
+    '    fi',
+    '    command tr "$@"',
+    '}',
+    'mv() {',
+    '    for _test_legacy_dest do :; done',
+    '    if [ "${TEST_LEGACY_WRITE_FAIL:-0}" = 1 ] && [ "$_test_legacy_dest" = "$STATE/blacklist.txt" ]; then return 1; fi',
+    '    command mv "$@"',
+    '}',
+    '',
+  ].join('\n');
+fs.writeFileSync(common, instrumented);
+try {
+  const kept = '# 中文注释\r\ncom.example.keep\r\n';
+  const spaces = [0x09, 0x0b, 0x0c, 0x0d, 0x20, 0x85, 0xa0, 0x1680,
+    0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007,
+    0x2008, 0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000];
+  for (const codePoint of spaces) {
+    const space = String.fromCodePoint(codePoint);
+    for (const command of ['list-remove', 'list-toggle']) {
+      fs.writeFileSync(black, kept + space + 'com.example.target' + space + ' # target\n');
+      assert.ok(call(['status']).data.blacklist.includes('com.example.target'));
+      resetTraces();
+      assert.equal(call([command, 'blacklist', 'com.example.target']).status, 0);
+      assert.equal(fs.readFileSync(black, 'utf8'), kept);
+      assert.equal(lines('legacy-notifications').length, 1);
+    }
+  }
+  for (const invalid of [
+    Buffer.from('com.example.\0target\ncom.example.keep\n'),
+    Buffer.from([0x23, 0xff, 0x0a]),
+    Buffer.from([0x23, 0xe2, 0x82]),
+    Buffer.from([0x23, 0xed, 0xa0, 0x80, 0x0a]),
+  ]) {
+    for (const command of ['list-add', 'list-remove', 'list-toggle']) {
+      fs.writeFileSync(black, invalid);
+      const before = snapshot();
+      resetTraces();
+      assert.equal(call([command, 'blacklist', 'com.example.keep']).status, 1);
+      assert.deepEqual(snapshot(), before);
+      assert.equal(lines('legacy-notifications').length, 0);
+    }
+  }
+  for (const command of ['list-add', 'list-remove', 'list-toggle']) {
+    fs.writeFileSync(black, kept);
+    const before = snapshot();
+    resetTraces();
+    assert.equal(call([command, 'blacklist', 'com.example.keep'],
+      { TEST_LEGACY_PARTIAL: '1' }).status, 1);
+    assert.deepEqual(snapshot(), before);
+    assert.equal(lines('legacy-notifications').length, 0);
+  }
+  for (const command of ['list-add', 'list-remove']) {
+    fs.writeFileSync(black, kept);
+    const before = snapshot();
+    resetTraces();
+    const pkg = command === 'list-add' ? 'com.example.new' : 'com.example.keep';
+    assert.equal(call([command, 'blacklist', pkg], { TEST_LEGACY_WRITE_FAIL: '1' }).status, 1);
+    assert.deepEqual(snapshot(), before);
+    assert.equal(lines('legacy-notifications').length, 0);
+    assert.ok(!fs.readdirSync(state).some(name => name.startsWith('.blacklist.txt.tmp')));
+  }
+  fs.writeFileSync(black, '');
+  assert.equal(call(['list-add', 'blacklist', 'com.example.new']).status, 0);
+  assert.equal(fs.readFileSync(black, 'utf8'), 'com.example.new\n');
+  fs.writeFileSync(black, savedBlack);
+  resetTraces();
+  const apps = call(['apps'], { MOCK_PM_SCALE: '1' });
+  assert.equal(apps.status, 0);
+  assert.ok(apps.data.apps.length >= 452);
+  assert.equal(lines('protection-queries').length, 1);
+  assert.ok(new Set(lines('protection-pids')).size <= 2,
+    'ordinary packages must share the request cache without a per-package subshell');
+  resetTraces();
+  const normal = call(['apps']);
+  assert.equal(normal.data.apps.find(app => app.pkg === 'com.hidden.magisk').coreProtected, true);
+  assert.equal(lines('protection-queries').length, 1);
+  assert.equal(call(['apps'], { MOCK_MAGISK_FAIL: '1' }).status, 1);
+} finally {
+  fs.writeFileSync(common, original);
+  fs.writeFileSync(black, savedBlack);
+}
+JS
+
+echo "==> 7c. Test legacy writers share the daemon list lock and release on errors"
+python3 - "$SR_TEST_SHELL" "$SR_TEST_SHELL_KIND" "$MOD_DIR" "$STATE_DIR" <<'PY'
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+shell, kind, mod_arg, state_arg = sys.argv[1:]
+mod, state = Path(mod_arg), Path(state_arg)
+prefix = ["sh"] if kind == "busybox" else ["--posix"] if kind == "posix" else []
+argv = [shell, *prefix, str(mod / "control.sh")]
+common = mod / "lib/common.sh"
+original = common.read_text()
+white, black = state / "whitelist.txt", state / "blacklist.txt"
+saved = [white.read_bytes(), black.read_bytes()]
+pending = state / ".lists.pending"
+requested = state / "reader-write-requested"
+notifications = state / "reader-notifications"
+query_ready, query_release = state / "query-ready", state / "query-release"
+children = []
+instrumented = original.replace("sr_lists_lock_acquire() {", "_test_original_lists_lock() {")
+instrumented = instrumented.replace("sr_detect_hidden_magisk() {", "_test_original_hidden_magisk() {")
+common.write_text(instrumented + r'''
+sr_lists_lock_acquire() {
+    : > "$STATE/reader-write-requested"
+    _test_original_lists_lock
+}
+sr_signal_daemon() { printf 'HUP\n' >> "$STATE/reader-notifications"; }
+sr_detect_hidden_magisk() {
+    if [ "${TEST_LIST_QUERY_GATE:-0}" = 1 ]; then
+        : > "$STATE/query-ready"
+        while [ ! -f "$STATE/query-release" ]; do sleep 0.01; done
+    fi
+    _test_original_hidden_magisk
+}
+mv() {
+    for _test_reader_dest do :; done
+    if [ "${TEST_LIST_COMMIT_FAIL:-0}" = 1 ] && [ "$_test_reader_dest" = "$STATE/blacklist.txt" ]; then return 1; fi
+    command mv "$@"
+}
+''')
+
+def launch(command, pkg="com.example.target", **extra):
+    process = subprocess.Popen([*argv, command, "blacklist", pkg],
+                               env={**os.environ, **extra}, text=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    children.append(process)
+    return process
+
+def finish(process):
+    out, err = process.communicate(timeout=15)
+    assert process.returncode is not None, err
+    return process.returncode, json.loads(out)
+
+def call(command, pkg="com.example.target", **extra):
+    return finish(launch(command, pkg, **extra))
+
+def wait_file(path, process):
+    end = time.monotonic() + 5
+    while not path.exists():
+        assert process.poll() is None, "writer exited before requesting its list lock"
+        assert time.monotonic() < end, "writer did not request its list lock"
+        time.sleep(0.01)
+
+def reset_traces():
+    requested.unlink(missing_ok=True)
+    notifications.write_text("")
+
+def locks_released():
+    for name in (".ctl.lock.flock", ".lists.lock"):
+        with (state / name).open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+try:
+    for command in ("list-add", "list-remove", "list-toggle"):
+        initial = "com.example.keep\n"
+        if command != "list-add":
+            initial += "com.example.target\n"
+        black.write_text(initial)
+        reset_traces()
+        with (state / ".lists.lock").open("a") as reader:
+            fcntl.flock(reader, fcntl.LOCK_SH)
+            writer = launch(command)
+            wait_file(requested, writer)
+            assert writer.poll() is None
+            assert black.read_text() == initial
+            assert notifications.read_text() == ""
+            # A source replacement while the writer waits must not be lost by
+            # an edit computed from an earlier, unprotected source read.
+            fresh = "com.example.fresh\n"
+            if command != "list-add":
+                fresh += "com.example.target\n"
+            black.write_text(fresh)
+            fcntl.flock(reader, fcntl.LOCK_UN)
+        code, result = finish(writer)
+        assert code == 0 and result["ok"], result
+        expected = "com.example.fresh\n"
+        if command == "list-add":
+            expected += "com.example.target\n"
+        assert black.read_text() == expected
+        assert notifications.read_text() == "HUP\n"
+        locks_released()
+
+    for command in ("list-add", "list-remove", "list-toggle"):
+        black.write_text("com.example.keep\ncom.example.target\n")
+        before = black.read_bytes()
+        reset_traces()
+        code, result = call(command, SWIPEREAPER_DISABLE_FLOCK="1")
+        assert code == 1 and result["code"] == "FLOCK_UNAVAILABLE", result
+        assert black.read_bytes() == before and notifications.read_text() == ""
+        locks_released()
+        black.write_bytes(b"com.example.\0target\n")
+        before = black.read_bytes()
+        reset_traces()
+        assert call(command)[0] == 1
+        assert black.read_bytes() == before and notifications.read_text() == ""
+        locks_released()
+
+    for command in ("list-add", "list-remove", "list-toggle"):
+        black.write_text("com.example.keep\n" if command == "list-add"
+                         else "com.example.keep\ncom.example.target\n")
+        before = black.read_bytes()
+        reset_traces()
+        assert call(command, TEST_LIST_COMMIT_FAIL="1")[0] == 1
+        assert black.read_bytes() == before and notifications.read_text() == ""
+        assert not list(state.glob(".blacklist.txt.tmp.*"))
+        locks_released()
+
+    black.write_text("com.example.keep\n")
+    reset_traces()
+    with (state / ".lists.lock").open("a") as reader:
+        fcntl.flock(reader, fcntl.LOCK_SH)
+        assert call("list-add")[0] == 1, "a busy reader must cause a bounded failure"
+        assert black.read_text() == "com.example.keep\n" and notifications.read_text() == ""
+    locks_released()
+
+    reset_traces()
+    for marker in (query_ready, query_release):
+        marker.unlink(missing_ok=True)
+    writer = launch("list-add", TEST_LIST_QUERY_GATE="1")
+    wait_file(query_ready, writer)
+    assert not requested.exists(), "the slow protection query must precede the list lock"
+    with (state / ".lists.lock").open("a") as reader:
+        fcntl.flock(reader, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    query_release.touch()
+    assert finish(writer)[0] == 0
+    locks_released()
+
+    pending.mkdir()
+    (pending / "whitelist.txt").write_text("# old white\ncom.example.savedwhite\n")
+    (pending / "blacklist.txt").write_text("# old black\ncom.example.savedblack\n")
+    white.write_text("com.example.uncommitted\n")
+    black.write_text("com.example.uncommitted\n")
+    reset_traces()
+    assert call("list-add")[0] == 0
+    assert white.read_text() == "# old white\ncom.example.savedwhite\n"
+    assert black.read_text() == "# old black\ncom.example.savedblack\ncom.example.target\n"
+    assert not pending.exists()
+    locks_released()
+
+    # Missing-file repair is a writer too and must wait for a live reader.
+    black.unlink()
+    old_white = white.read_bytes()
+    reset_traces()
+    with (state / ".lists.lock").open("a") as reader:
+        fcntl.flock(reader, fcntl.LOCK_SH)
+        initializer = subprocess.Popen([*argv, "status"], env=os.environ, text=True,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        children.append(initializer)
+        wait_file(requested, initializer)
+        assert initializer.poll() is None and not black.exists()
+        fcntl.flock(reader, fcntl.LOCK_UN)
+    assert finish(initializer)[0] == 0
+    assert black.read_bytes() == (mod / "defaults/blacklist.txt").read_bytes()
+    assert white.read_bytes() == old_white
+    locks_released()
+
+    # Keep mkdir initialization compatibility only when PID identity reports no
+    # daemon; an active exact executable must prevent an uncoordinated repair.
+    pid_file = state / "swipereaper.pid"
+    saved_pid = pid_file.read_bytes() if pid_file.exists() else None
+    sleeper = subprocess.Popen(["/bin/sleep", "20"])
+    children.append(sleeper)
+    try:
+        pid_file.write_text(str(sleeper.pid) + "\n")
+        black.unlink()
+        stopped_env = {**os.environ, "SWIPEREAPER_DISABLE_FLOCK": "1",
+                       "SWIPEREAPER_SKIP_PROC_CHECK": "0", "SWIPEREAPER_BIN": "/bin/sleep"}
+        rejected = subprocess.Popen([*argv, "status"], env=stopped_env, text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        children.append(rejected)
+        assert finish(rejected)[0] == 1
+        assert not black.exists() and white.read_bytes() == old_white
+        sleeper.terminate()
+        sleeper.wait(timeout=5)
+        pid_file.unlink()
+        initialized = subprocess.Popen([*argv, "status"], env=stopped_env, text=True,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        children.append(initialized)
+        assert finish(initialized)[0] == 0
+        assert black.read_bytes() == (mod / "defaults/blacklist.txt").read_bytes()
+        assert white.read_bytes() == old_white
+        assert not (state / ".ctl.lock").exists()
+    finally:
+        if sleeper.poll() is None:
+            sleeper.terminate()
+            sleeper.wait(timeout=5)
+        if saved_pid is None:
+            pid_file.unlink(missing_ok=True)
+        else:
+            pid_file.write_bytes(saved_pid)
+finally:
+    query_release.touch()
+    for process in children:
+        if process.poll() is None:
+            process.kill()
+            process.communicate(timeout=5)
+    common.write_text(original)
+    white.write_bytes(saved[0])
+    black.write_bytes(saved[1])
+PY
+
 echo "==> 8. Test toggle-pause guard, start-daemon paused clearing, action.sh, and clear-logs"
 printf '1\n' > "$STATE_DIR/paused"
 if sr_test_shell "$MOD_DIR/control.sh" toggle-pause >/dev/null 2>&1; then
@@ -935,6 +1290,154 @@ test -s "$STATE_DIR/history.tsv"
 sr_test_shell "$MOD_DIR/control.sh" clear-logs >/dev/null
 test ! -s "$STATE_DIR/swipereaper.log"
 test ! -s "$STATE_DIR/history.tsv"
+
+echo "==> 8b. Test queued lifecycle guards and teardown with damaged policy"
+node - "$SR_TEST_SHELL" "$SR_TEST_SHELL_KIND" "$MOD_DIR" "$TMP_ROOT" <<'JS'
+const fs = require('fs');
+const path = require('path');
+const assert = require('assert/strict');
+const { spawn } = require('child_process');
+const [shell, kind, sourceMod, temp] = process.argv.slice(2);
+const prefix = kind === 'busybox' ? ['sh'] : kind === 'posix' ? ['--posix'] : [];
+const root = path.join(temp, 'lifecycle-audit');
+const mod = path.join(root, 'mod');
+const state = path.join(root, 'state');
+fs.mkdirSync(root);
+fs.cpSync(sourceMod, mod, { recursive: true });
+fs.mkdirSync(state);
+for (const name of ['config.conf', 'whitelist.txt', 'blacklist.txt']) {
+  fs.copyFileSync(path.join(mod, 'defaults', name), path.join(state, name));
+}
+const common = path.join(mod, 'lib/common.sh');
+const original = fs.readFileSync(common, 'utf8');
+fs.writeFileSync(common, original
+  .replace('sr_control_lock_acquire() {', '_test_control_lock_acquire() {') + [
+    '',
+    'sr_control_lock_acquire() {',
+    '    [ "${TEST_LIFECYCLE_REQUEST:-0}" != 1 ] || : > "$STATE/requested"',
+    '    _test_control_lock_acquire',
+    '}',
+    'if [ "${TEST_LIFECYCLE_GUARD:-0}" = 1 ]; then',
+    '    sr_daemon_alive() { [ "$TEST_DAEMON_ALIVE" = 1 ]; }',
+    '    sr_start_daemon_bg() { printf "start\\n" >> "$STATE/effects"; }',
+    '    sr_stop_daemon() { printf "stop\\n" >> "$STATE/effects"; }',
+    '    sr_signal_daemon() { printf "signal\\n" >> "$STATE/effects"; }',
+    'fi',
+    '',
+  ].join('\n'));
+const env = { ...process.env, SWIPEREAPER_STATE: state, SWIPEREAPER_MODDIR: mod,
+  SWIPEREAPER_BIN: path.join(mod, 'bin', 'swipereaperd') };
+const children = new Set();
+function launch(command, args, extraEnv = {}) {
+  const child = spawn(command, args, {
+    env: { ...env, ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  children.add(child);
+  let stdout = '', stderr = '';
+  child.stdout.on('data', b => { stdout += b; });
+  child.stderr.on('data', b => { stderr += b; });
+  const result = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => child.kill('SIGKILL'), 15000);
+    child.on('error', err => { clearTimeout(timer); children.delete(child); reject(err); });
+    child.on('close', (status, signal) => {
+      clearTimeout(timer); children.delete(child);
+      resolve({ status, signal, stdout, stderr });
+    });
+  });
+  return { child, result };
+}
+function entry(script, args = [], extraEnv = {}) {
+  return launch(shell, [...prefix, path.join(mod, script), ...args], extraEnv);
+}
+async function until(predicate) {
+  const deadline = Date.now() + 5000;
+  while (!predicate()) {
+    assert.ok(Date.now() < deadline, 'lifecycle fixture timed out');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+async function queuedGuard(flag, script, args, live, disableFlock) {
+  for (const name of ['requested', 'locked', 'release']) {
+    fs.rmSync(path.join(state, name), { force: true });
+  }
+  fs.writeFileSync(path.join(state, 'paused'), '1\n');
+  fs.writeFileSync(path.join(state, 'effects'), '');
+  const extra = { SWIPEREAPER_DISABLE_FLOCK: disableFlock,
+    TEST_LIFECYCLE_GUARD: '1', TEST_DAEMON_ALIVE: live };
+  const holder = launch(shell, [...prefix, '-c', [
+    '. "$1/lib/common.sh"',
+    'sr_control_lock_acquire || exit 1',
+    ': > "$STATE/locked"',
+    'while [ ! -f "$STATE/release" ]; do sleep 0.01; done',
+    'sr_lock_release',
+  ].join('\n'), '_', mod], extra);
+  try {
+    await until(() => fs.existsSync(path.join(state, 'locked')));
+    const request = entry(script, args, { ...extra, TEST_LIFECYCLE_REQUEST: '1' });
+    await until(() => fs.existsSync(path.join(state, 'requested')));
+    fs.writeFileSync(path.join(mod, flag), '');
+    fs.writeFileSync(path.join(state, 'release'), '');
+    const response = await request.result;
+    assert.equal(response.signal, null);
+    assert.equal(response.status, 1, script + ' must recheck ' + flag + ' after the wait');
+    assert.equal(fs.readFileSync(path.join(state, 'effects'), 'utf8'), '');
+    assert.equal(fs.readFileSync(path.join(state, 'paused'), 'utf8'), '1\n');
+    assert.equal((await holder.result).status, 0);
+  } finally {
+    fs.rmSync(path.join(mod, flag), { force: true });
+    fs.writeFileSync(path.join(state, 'release'), '');
+    if (holder.child.exitCode === null) holder.child.kill('SIGTERM');
+    await holder.result;
+  }
+}
+async function damagedTeardown(disableFlock, damage) {
+  const pending = path.join(state, '.lists.pending');
+  fs.mkdirSync(pending);
+  fs.writeFileSync(path.join(pending, 'whitelist.txt'), 'com.example.old\n');
+  if (damage === 'utf8') fs.writeFileSync(path.join(pending, 'blacklist.txt'), Buffer.from([0xff]));
+  const saved = ['whitelist.txt', 'blacklist.txt'].map(name => fs.readFileSync(path.join(state, name)));
+  const sleeper = launch('/bin/sleep', ['20']);
+  const realEnv = { SWIPEREAPER_DISABLE_FLOCK: disableFlock,
+    SWIPEREAPER_BIN: '/bin/sleep', SWIPEREAPER_SKIP_PROC_CHECK: '0' };
+  try {
+    await until(() => fs.existsSync('/proc/' + sleeper.child.pid + '/exe'));
+    fs.writeFileSync(path.join(state, 'swipereaper.pid'), String(sleeper.child.pid) + '\n');
+    const restart = await entry('control.sh', ['restart-daemon'], realEnv).result;
+    assert.equal(restart.status, 1, 'restart must reject a damaged journal before stopping');
+    assert.equal(sleeper.child.exitCode, null);
+    assert.equal(sleeper.child.signalCode, null);
+    const removed = await entry('uninstall.sh', [], realEnv).result;
+    assert.equal(removed.status, 0, removed.stderr);
+    await sleeper.result;
+    assert.equal(sleeper.child.signalCode, 'SIGTERM');
+    assert.ok(!fs.existsSync(path.join(state, 'swipereaper.pid')));
+    assert.ok(fs.existsSync(pending), 'failed policy must remain available for repair');
+    assert.equal(fs.readFileSync(path.join(pending, 'whitelist.txt'), 'utf8'), 'com.example.old\n');
+    if (damage === 'utf8') assert.deepEqual(fs.readFileSync(path.join(pending, 'blacklist.txt')), Buffer.from([0xff]));
+    assert.deepEqual(['whitelist.txt', 'blacklist.txt'].map(name => fs.readFileSync(path.join(state, name))), saved);
+  } finally {
+    if (sleeper.child.exitCode === null && sleeper.child.signalCode === null) sleeper.child.kill('SIGTERM');
+    await sleeper.result;
+    fs.rmSync(pending, { recursive: true, force: true });
+  }
+}
+async function main() {
+  try {
+    for (const disableFlock of ['0', '1']) {
+      for (const flag of ['disable', 'remove']) {
+        await queuedGuard(flag, 'control.sh', ['start-daemon'], '0', disableFlock);
+        await queuedGuard(flag, 'control.sh', ['restart-daemon'], '1', disableFlock);
+        await queuedGuard(flag, 'action.sh', [], '1', disableFlock);
+      }
+      await damagedTeardown(disableFlock, 'missing');
+      await damagedTeardown(disableFlock, 'utf8');
+    }
+  } finally {
+    for (const child of children) child.kill('SIGTERM');
+  }
+}
+main().catch(err => { console.error(err); process.exitCode = 1; });
+JS
 
 echo "==> 9. Test mkdir locking, stale owner recovery, and unpublished-owner exclusion"
 mkdir -p "$STATE_DIR/.ctl.lock"

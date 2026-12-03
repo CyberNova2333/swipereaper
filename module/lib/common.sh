@@ -190,20 +190,37 @@ sr_ensure_state_dir() {
         _sr_init_owns_lock=1
     fi
     _sr_init_status=0
-    for _sr_file in config.conf whitelist.txt blacklist.txt; do
-        if [ -L "$STATE/$_sr_file" ] || { [ -e "$STATE/$_sr_file" ] && [ ! -f "$STATE/$_sr_file" ]; }; then
-            _sr_init_status=1
-            break
-        fi
-        # Recheck under the same lock used by user configuration updates.
-        if [ ! -f "$STATE/$_sr_file" ]; then
-            if [ -f "$MODDIR/defaults/$_sr_file" ]; then
-                sr_atomic_copy_file "$MODDIR/defaults/$_sr_file" "$STATE/$_sr_file" 600 || { _sr_init_status=1; break; }
-            else
-                sr_atomic_write_text "$STATE/$_sr_file" "" 600 || { _sr_init_status=1; break; }
+    _sr_init_owns_lists_lock=0
+    if [ ! -f "$STATE/whitelist.txt" ] || [ ! -f "$STATE/blacklist.txt" ]; then
+        # Repairing a missing list is also a list write. A running daemon may
+        # already hold a coherent pair read even though a file was moved away.
+        if _sr_has_flock; then
+            if [ "$_SR_LISTS_LOCK_HELD" != 1 ]; then
+                if sr_lists_lock_acquire; then _sr_init_owns_lists_lock=1; else _sr_init_status=1; fi
             fi
+        elif sr_daemon_alive; then
+            _sr_init_status=1
         fi
-    done
+        # Without FD flock, a stopped daemon can still be initialized safely:
+        # the control lock prevents every supported startup until we finish.
+    fi
+    if [ "$_sr_init_status" = 0 ]; then
+        for _sr_file in config.conf whitelist.txt blacklist.txt; do
+            if [ -L "$STATE/$_sr_file" ] || { [ -e "$STATE/$_sr_file" ] && [ ! -f "$STATE/$_sr_file" ]; }; then
+                _sr_init_status=1
+                break
+            fi
+            # Recheck under the same lock used by user configuration updates.
+            if [ ! -f "$STATE/$_sr_file" ]; then
+                if [ -f "$MODDIR/defaults/$_sr_file" ]; then
+                    sr_atomic_copy_file "$MODDIR/defaults/$_sr_file" "$STATE/$_sr_file" 600 || { _sr_init_status=1; break; }
+                else
+                    sr_atomic_write_text "$STATE/$_sr_file" "" 600 || { _sr_init_status=1; break; }
+                fi
+            fi
+        done
+    fi
+    if [ "$_sr_init_owns_lists_lock" = 1 ]; then sr_lists_lock_release; fi
     if [ "$_sr_init_owns_lock" = 1 ]; then sr_lock_release; fi
     return "$_sr_init_status"
 }
@@ -521,7 +538,10 @@ _sr_write_lock_pid() {
     mv -f "$_sr_ptmp" "$_sr_ldir/pid" || { rm -f "$_sr_ptmp" 2>/dev/null || true; return 1; }
 }
 
-sr_lock_acquire() {
+# Acquire only the control lock. Teardown must be able to stop the daemon even
+# when a damaged policy journal cannot be restored; ordinary callers use the
+# recovering wrapper below.
+sr_control_lock_acquire() {
     _sr_install_lock_traps
     # $$ is the parent shell PID inside POSIX asynchronous/subshell blocks.
     # The builtin opens procfs in this process, before any external helper runs.
@@ -548,11 +568,6 @@ sr_lock_acquire() {
         done
         _SR_LOCK_MODE="flock"
         _SR_CTL_LOCK_HELD=1
-        if ! sr_recover_lists_transaction; then
-            _SR_LISTS_RECOVERY_FAILED=1
-            sr_lock_release
-            return 2
-        fi
         return 0
     fi
 
@@ -565,11 +580,6 @@ sr_lock_acquire() {
             if _sr_write_lock_pid "$_sr_lock_dir"; then
                 _SR_LOCK_MODE="mkdir"
                 _SR_CTL_LOCK_HELD=1
-                if ! sr_recover_lists_transaction; then
-                    _SR_LISTS_RECOVERY_FAILED=1
-                    sr_lock_release
-                    return 2
-                fi
                 return 0
             fi
             rm -rf "$_sr_lock_dir" 2>/dev/null || true
@@ -607,6 +617,15 @@ sr_lock_acquire() {
             _sr_tries=$((_sr_tries + 10))
         fi
     done
+}
+
+sr_lock_acquire() {
+    sr_control_lock_acquire || return $?
+    if ! sr_recover_lists_transaction; then
+        _SR_LISTS_RECOVERY_FAILED=1
+        sr_lock_release
+        return 2
+    fi
 }
 
 sr_lock_release() {
@@ -1207,7 +1226,13 @@ sr_write_lists_snapshot() {
 sr_list_contains() {
     _sr_file=$1
     _sr_target=$2
-    sr_list_entries "$_sr_file" | grep -Fxq -- "$_sr_target"
+    # Keep read failure distinct from absence. The validated source remains in
+    # this shell for a legacy writer to edit without another unchecked read.
+    sr_read_list_csv "$_sr_file" || return 2
+    case ",$_SR_LIST_CSV," in
+        *",$_sr_target,"*) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 sr_list_add() {
@@ -1215,19 +1240,20 @@ sr_list_add() {
     _sr_target=$2
     sr_valid_pkg "$_sr_target" || return 1
     [ ! -L "$_sr_file" ] || return 1
-    if sr_list_contains "$_sr_file" "$_sr_target"; then
-        return 0
-    fi
+    _sr_contains_status=0
+    sr_list_contains "$_sr_file" "$_sr_target" || _sr_contains_status=$?
+    case "$_sr_contains_status" in 0) return 0 ;; 1) : ;; *) return 1 ;; esac
     _sr_dir=${_sr_file%/*}
     [ "$_sr_dir" != "$_sr_file" ] || _sr_dir=.
     _sr_base=${_sr_file##*/}
     _sr_tmp=$(sr_mktemp_file "$_sr_dir" ".${_sr_base}.tmp") || return 1
-    if [ -r "$_sr_file" ]; then
-        cp "$_sr_file" "$_sr_tmp" 2>/dev/null || { rm -f "$_sr_tmp" 2>/dev/null || true; return 1; }
-    fi
-    if [ -s "$_sr_tmp" ] && [ -n "$(tail -c 1 "$_sr_tmp")" ]; then
-        printf '\n' >> "$_sr_tmp" || { rm -f "$_sr_tmp" 2>/dev/null || true; return 1; }
-    fi
+    while IFS= read -r _sr_source_line; do
+        case "$_sr_source_line" in
+            V*) printf '%s\n' "${_sr_source_line#V}" >> "$_sr_tmp" || { rm -f "$_sr_tmp" 2>/dev/null || true; return 1; } ;;
+        esac
+    done <<EOF
+$_SR_UTF8_SOURCE
+EOF
     printf '%s\n' "$_sr_target" >> "$_sr_tmp" || { rm -f "$_sr_tmp" 2>/dev/null || true; return 1; }
     chmod 600 "$_sr_tmp" 2>/dev/null || true
     [ ! -L "$_sr_file" ] || { rm -f "$_sr_tmp" 2>/dev/null || true; return 1; }
@@ -1239,23 +1265,22 @@ sr_list_remove() {
     _sr_target=$2
     sr_valid_pkg "$_sr_target" || return 1
     [ ! -L "$_sr_file" ] || return 1
+    _sr_contains_status=0
+    sr_list_contains "$_sr_file" "$_sr_target" || _sr_contains_status=$?
+    case "$_sr_contains_status" in 0) : ;; 1) return 0 ;; *) return 1 ;; esac
     _sr_dir=${_sr_file%/*}
     [ "$_sr_dir" != "$_sr_file" ] || _sr_dir=.
     _sr_base=${_sr_file##*/}
     _sr_tmp=$(sr_mktemp_file "$_sr_dir" ".${_sr_base}.tmp") || return 1
-    _sr_cr=$(printf '\r')
-    if [ -r "$_sr_file" ]; then
-        while IFS= read -r _sr_raw || [ -n "$_sr_raw" ]; do
-            _sr_clean=${_sr_raw%"$_sr_cr"}
-            _sr_item=${_sr_clean%%#*}
-            _sr_item=${_sr_item#"${_sr_item%%[! 	]*}"}
-            _sr_item=${_sr_item%"${_sr_item##*[! 	]}"}
-            if [ "$_sr_item" = "$_sr_target" ]; then
-                continue
-            fi
-            printf '%s\n' "$_sr_clean" >> "$_sr_tmp" || { rm -f "$_sr_tmp" 2>/dev/null || true; return 1; }
-        done < "$_sr_file"
-    fi
+    while IFS= read -r _sr_source_line; do
+        case "$_sr_source_line" in V*) : ;; *) continue ;; esac
+        _sr_clean=${_sr_source_line#V}
+        sr_trim_config_space "${_sr_clean%%#*}"
+        [ "$_sr_trimmed" != "$_sr_target" ] || continue
+        printf '%s\n' "$_sr_clean" >> "$_sr_tmp" || { rm -f "$_sr_tmp" 2>/dev/null || true; return 1; }
+    done <<EOF
+$_SR_UTF8_SOURCE
+EOF
     chmod 600 "$_sr_tmp" 2>/dev/null || true
     [ ! -L "$_sr_file" ] || { rm -f "$_sr_tmp" 2>/dev/null || true; return 1; }
     mv -f "$_sr_tmp" "$_sr_file" || { rm -f "$_sr_tmp" 2>/dev/null || true; return 1; }

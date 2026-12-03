@@ -16,7 +16,9 @@ fi
 [ ! -L "$STATE" ] || exit 1
 [ -e "$STATE" ] || exit 0
 [ -d "$STATE" ] || exit 1
-sr_lock_acquire || exit 1
+# Stopping is safe without reading policy. Preserve an unrecoverable pending
+# transaction for a later repair unless the user's purge option is enabled.
+sr_control_lock_acquire || exit 1
 sr_stop_daemon || { sr_lock_release; exit 1; }
 
 if [ -d "$STATE" ] && [ ! -L "$STATE" ]; then
