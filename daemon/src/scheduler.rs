@@ -424,6 +424,10 @@ impl Scheduler {
     }
 
     pub fn wake_all(&self) {
+        // Synchronize with the worker's predicate-check-to-wait transition.
+        // Shutdown is an atomic flag outside this mutex, so a bare notify can
+        // otherwise arrive before the idle worker has registered its wait.
+        let _guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.cv.notify_all();
     }
 
@@ -768,6 +772,30 @@ pub fn make_scheduler_arc() -> Arc<Scheduler> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn wake_all_cannot_pass_an_idle_workers_check_to_wait_window() {
+        use std::sync::mpsc;
+        let scheduler = Arc::new(Scheduler::new());
+        // Hold exactly the mutex that run_worker retains after checking the
+        // shutdown predicate and before registering an idle Condvar wait.
+        let inner = scheduler.inner.lock().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let notifier_scheduler = Arc::clone(&scheduler);
+        let notifier = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            notifier_scheduler.wake_all();
+            finished_tx.send(()).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let notified_before_wait = finished_rx.recv_timeout(Duration::from_millis(100)).is_ok();
+        let (inner, result) = scheduler.cv.wait_timeout(inner, Duration::from_secs(2)).unwrap();
+        drop(inner);
+        notifier.join().unwrap();
+        assert!(!notified_before_wait, "the wake must wait for the worker to register its idle wait");
+        assert!(!result.timed_out(), "an idle worker must receive the wake without a second notification");
+    }
 
     struct MockBackend {
         fg: HashSet<(Option<i32>, String)>,
