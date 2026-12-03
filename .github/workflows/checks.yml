@@ -41,10 +41,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: 安装 ShellCheck、Dash 与 BusyBox
+      - name: 安装 ShellCheck、Dash、BusyBox、Mksh 与 Toybox
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends shellcheck dash busybox
+          sudo apt-get install -y --no-install-recommends shellcheck dash busybox mksh toybox
 
       - name: 安装 Rust 稳定工具链与 aarch64-linux-android 目标
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
@@ -84,11 +84,17 @@ jobs:
             tests/build_version_test.sh \
             tests/shell_test.sh
 
-      - name: 运行 POSIX Sh / Dash / BusyBox Ash 集成测试
+      - name: 运行 POSIX Sh / Dash / BusyBox Ash / Mksh 集成测试
         run: |
           sh tests/shell_test.sh
           dash tests/shell_test.sh
           busybox sh tests/shell_test.sh
+          mksh tests/shell_test.sh
+
+      - name: 校验轻量状态与按需日志查询
+        run: |
+          python3 tests/control_latency_test.py sh
+          python3 tests/control_latency_test.py mksh
 
       - name: 校验构建版本与模块元数据契约
         run: |
