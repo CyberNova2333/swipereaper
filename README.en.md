@@ -21,7 +21,7 @@ A lightweight, zero-polling Android root module (**Magisk / KernelSU / APatch**,
 
 The public demo shares the native WebUI app-list, policy, and activity pages. Original fictional device data lets you search, apply drafts, pause sample state, view logs, and reset. Changes stay in page memory and disappear on reload. It does not connect to Android, execute root commands, or access real devices, files, or the clipboard. Native module installation and behavior remain separate.
 
-See the [demo build and publication guide](repo-docs/modules/public-demo.md) and [manual Pages workflow](https://github.com/CyberNova2333/swipereaper/actions/workflows/public-demo.yml). The initial deployment uses the actual default URL returned by GitHub Pages; a custom demo domain is not announced before its DNS and HTTPS are verified. Exact source identity, file digests, and project license texts accompany the static artifact.
+[Open the interactive demo](https://swipereaper.cbnv.me/). See the [demo build and publication guide](repo-docs/modules/public-demo.md) and [manual Pages workflow](https://github.com/CyberNova2333/swipereaper/actions/workflows/public-demo.yml). Exact source identity, file digests, and project license texts accompany the static artifact; publication also verifies the fixed domain and CNAME.
 
 ## Architecture & Zero-Polling Design
 

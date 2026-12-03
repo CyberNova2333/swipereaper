@@ -23,7 +23,7 @@
 [build-public-demo.mjs](../../scripts/build-public-demo.mjs) 只复制 [public-demo-files.mjs](../../scripts/public-demo-files.mjs) 中的固定清单，基于原模块 HTML 生成演示入口。公开产物不包含 `api.mjs`、`native-entry.mjs`、`vendor/`、Shell 控制脚本或守护进程。CSP 禁止运行期连接、worker、frame 和对象；本地校验还检查模块依赖闭包、原生引用与外部资源。页面本身的 HTML/CSS/ESM 仍需同源加载；源码与说明链接是用户主动导航，不是后台 API 请求。
 
 - `demo-info.json` 记录完整 `sourceCommit`、对应源码地址、`sourceDirty`、源文件指纹 `revision`，以及原创样例、本页内存、无原生桥/系统动作等边界。
-- `publication-files.json` 记录每个源输入和全部 15 个发布文件的路径、字节数与 SHA-256。清单不哈希自身；CI 将清单原字节摘要作为可信输出传给公网验证阶段。
+- `publication-files.json` 记录每个源输入和全部 16 个发布文件（含固定域名 `CNAME`）的路径、字节数与 SHA-256。清单不哈希自身；CI 将清单原字节摘要作为可信输出传给公网验证阶段。
 - `public-demo/build-info.mjs` 与 JSON 回执逐字段一致，界面直接显示对应源码身份。
 - 五份项目许可/说明文件原样随公开产物提供。原生 ZIP 仍照常携带它实际使用的 KernelSU、NDK、Rust 声明；这些组件不进入公开网页。
 - 正式构建要求干净检出、精确 SHA 和尚不存在的输出目录。输入符号链接、未知输出文件、摘要变化、缺失许可或来源不符均失败；失败的临时构建目录会清理，不覆盖旧产物。
@@ -50,7 +50,7 @@ PLAYWRIGHT_MODULE=/path/to/playwright-core/index.mjs BROWSER_EXECUTABLE=/path/to
 
 构建阶段运行全部 Node 测试、固定来源构建、真实浏览器交互和最终产物校验。Pages 发布使用独立写权限 job，部署前再次核对 main 没有前移。最后按部署 API 实际返回的固定 URL 下载清单及每个文件，验证来源与可信清单摘要；只允许有界等待原 URL 的传播，不通过查询参数绕缓存冒充完成。
 
-新站先使用 GitHub Pages API 实际返回的默认地址。未完成域名 DNS 与 HTTPS 核验前，不写 CNAME，也不在项目元数据中把尚未可用的专属域名标作 Demo 入口。本项目没有加入中央文档快照集合；使用说明仍指向真实 GitHub README。
+正式入口为 [https://swipereaper.cbnv.me/](https://swipereaper.cbnv.me/)。用户添加 DNS CNAME 后，由 GitHub Pages 配置绑定专用域名并提供 HTTPS；默认 Pages 地址随后由托管平台导向专用域名。构建清单中的 `SITE_URL` 是唯一固定入口，产物写入精确 `CNAME`，回执记录 `publicUrl`，本地及线上校验拒绝其他主机或路径。HTML/CSS/ESM 使用相对路径，不因域名切换改变原生模块或样例行为。本项目没有加入中央文档快照集合；使用说明仍指向真实 GitHub README。
 
 ## 验证覆盖与限制
 

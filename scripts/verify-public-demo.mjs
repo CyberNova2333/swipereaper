@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { REPOSITORY, COPY_FILES, PUBLIC_FILES, INPUT_FILES, CSP } from './public-demo-files.mjs';
+import { REPOSITORY, SITE_URL, COPY_FILES, PUBLIC_FILES, INPUT_FILES, CSP } from './public-demo-files.mjs';
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const jsonBytes = value => Buffer.from(JSON.stringify(value, null, 2) + '\n');
 function ensure(ok, message) { if (!ok) throw new Error(message); }
@@ -18,6 +18,7 @@ function checkReceipt(info, manifest, expectedSource, allowDirty) {
   ensure(/^[0-9a-f]{40}$/.test(info.sourceCommit) && (!expectedSource || info.sourceCommit === expectedSource), 'Source commit mismatch');
   ensure(typeof info.sourceDirty === 'boolean' && (allowDirty || !info.sourceDirty), 'Dirty build cannot be published');
   ensure(info.sourceRepository === REPOSITORY && info.correspondingSource === REPOSITORY + '/tree/' + info.sourceCommit, 'Invalid corresponding source');
+  ensure(info.publicUrl === SITE_URL, 'Invalid canonical demo URL in receipt');
   ensure(info.sampleData === 'original-fictional-device' && info.stateScope === 'page-memory', 'Invalid sample boundary');
   ensure(info.nativeBridge === false && info.systemActions === false && info.outboundRequests === false, 'Unsafe demo capabilities');
   ensure(manifest.schema === 1 && manifest.sourceCommit === info.sourceCommit && manifest.revision === info.revision, 'Manifest identity mismatch');
@@ -26,6 +27,7 @@ function checkReceipt(info, manifest, expectedSource, allowDirty) {
   ensure(sha(jsonBytes(manifest.sourceFiles)) === info.revision, 'Source fingerprint mismatch');
 }
 function checkContent(files, info) {
+  ensure(files.get('CNAME').toString('utf8') === new URL(SITE_URL).hostname + '\n', 'Unexpected CNAME hostname');
   const html = files.get('index.html').toString('utf8');
   ensure(html.includes('content="' + CSP + '"'), 'Strict demo CSP missing');
   ensure(html.includes('data-demo="true"') && html.includes('id="demo-description"') && html.includes('<noscript>'), 'Visible sample disclosure missing');
@@ -107,6 +109,7 @@ async function boundedGet(url) {
 export async function verifyLive(baseUrl, { expectedSource, expectedManifestSha256 } = {}) {
   const base = new URL(baseUrl);
   ensure(base.protocol === 'https:' && !base.username && !base.password && !base.search && !base.hash && base.pathname.endsWith('/'), 'Expected a fixed HTTPS site root');
+  ensure(base.href === SITE_URL, 'Expected canonical demo URL');
   ensure(/^[0-9a-f]{40}$/.test(expectedSource ?? '') && /^[0-9a-f]{64}$/.test(expectedManifestSha256 ?? ''), 'Live verification requires trusted source and manifest identities');
   const manifestBytes = await boundedGet(new URL('publication-files.json', base));
   ensure(sha(manifestBytes) === expectedManifestSha256, 'Live manifest has not reached the expected build');

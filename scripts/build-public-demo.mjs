@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { REPOSITORY, COPY_FILES, PUBLIC_FILES, INPUT_FILES, CSP } from './public-demo-files.mjs';
+import { REPOSITORY, SITE_URL, COPY_FILES, PUBLIC_FILES, INPUT_FILES, CSP } from './public-demo-files.mjs';
 import { verifyDirectory } from './verify-public-demo.mjs';
 
 const DEFAULT_ROOT = fileURLToPath(new URL('../', import.meta.url));
@@ -104,7 +104,7 @@ export async function buildPublicDemo({ rootDir = DEFAULT_ROOT, outputDir, expec
   }
   const revision = digest(jsonBytes(sourceFiles));
   const info = {
-    schema: 1, project: 'swipereaper', mode: 'static-demo', sourceRepository: REPOSITORY,
+    schema: 1, project: 'swipereaper', mode: 'static-demo', sourceRepository: REPOSITORY, publicUrl: SITE_URL,
     sourceCommit, sourceDirty, revision, correspondingSource: REPOSITORY + '/tree/' + sourceCommit,
     sampleData: 'original-fictional-device', stateScope: 'page-memory',
     nativeBridge: false, systemActions: false, outboundRequests: false,
@@ -119,6 +119,7 @@ export async function buildPublicDemo({ rootDir = DEFAULT_ROOT, outputDir, expec
     }
     await fs.writeFile(path.join(stage, 'index.html'), renderHtml(inputs.get('module/webroot/index.html').toString('utf8'), info), { flag: 'wx' });
     await fs.writeFile(path.join(stage, '.nojekyll'), '', { flag: 'wx' });
+    await fs.writeFile(path.join(stage, 'CNAME'), new URL(SITE_URL).hostname + '\n', { flag: 'wx' });
     await fs.writeFile(path.join(stage, 'demo-info.json'), jsonBytes(info), { flag: 'wx' });
     await fs.writeFile(path.join(stage, 'public-demo/build-info.mjs'), '// Generated from this exact build.\nexport const BUILD_INFO = Object.freeze(' + JSON.stringify(info) + ');\n', { flag: 'wx' });
     const files = [];

@@ -6,10 +6,11 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createDemoClient } from '../public-demo/client.mjs';
 import { buildPublicDemo } from '../scripts/build-public-demo.mjs';
 import { verifyDirectory, verifyLive } from '../scripts/verify-public-demo.mjs';
-import { INPUT_FILES, PUBLIC_FILES } from '../scripts/public-demo-files.mjs';
+import { INPUT_FILES, PUBLIC_FILES, SITE_URL } from '../scripts/public-demo-files.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const lists = s => ({
@@ -128,6 +129,8 @@ test('public build is source-bound, deterministic and contains only the approved
   assert.match(html, /connect-src 'none'/);
   assert.match(html, /blob\/[0-9a-f]{40}\/README.md/);
   assert.doesNotMatch(html, /\/internal\/|native-entry.mjs/);
+  assert.equal(await fs.readFile(path.join(built, 'CNAME'), 'utf8'), 'swipereaper.cbnv.me\n');
+  assert.equal(JSON.parse(await fs.readFile(path.join(built, 'demo-info.json'))).publicUrl, SITE_URL);
   await assert.rejects(buildPublicDemo({ rootDir: fixture, outputDir: built }), /already exists/);
   await assert.rejects(buildPublicDemo({ rootDir: fixture, outputDir: path.join(temporary, 'wrong'), expectedSource: '0'.repeat(40) }), /Source commit mismatch/);
 });
@@ -149,6 +152,19 @@ test('verification rejects changed bytes, missing licenses, native extras and sy
   await assert.rejects(verifyDirectory(built, { expectedSource: '0'.repeat(40) }), /Source commit mismatch/);
 });
 
+test('a different CNAME is rejected even when its public digest is recomputed', async () => {
+  const altered = await copyBuild();
+  const bytes = Buffer.from('other.example.invalid\n');
+  await fs.writeFile(path.join(altered, 'CNAME'), bytes);
+  const manifestPath = path.join(altered, 'publication-files.json');
+  const manifest = JSON.parse(await fs.readFile(manifestPath));
+  const entry = manifest.files.find(file => file.path === 'CNAME');
+  entry.bytes = bytes.length;
+  entry.sha256 = createHash('sha256').update(bytes).digest('hex');
+  await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+  await assert.rejects(verifyDirectory(altered), /Unexpected CNAME/);
+});
+
 test('local dirty review cannot silently become a release build', async () => {
   await fs.appendFile(path.join(fixture, 'public-demo/demo.css'), '\n/* local review */\n');
   await assert.rejects(buildPublicDemo({ rootDir: fixture, outputDir: path.join(temporary, 'dirty-denied') }), /clean checkout/);
@@ -163,5 +179,8 @@ test('live verification requires an exact fixed URL and external trusted identit
   for (const url of ['http://example.invalid/', 'https://example.invalid/?x=1', 'https://user@example.invalid/']) {
     await assert.rejects(verifyLive(url, { expectedSource: source, expectedManifestSha256: buildResult.manifestSha256 }), /fixed HTTPS/);
   }
-  await assert.rejects(verifyLive('https://example.invalid/'), /trusted source and manifest/);
+  for (const url of ['https://example.invalid/', 'https://cybernova2333.github.io/swipereaper/', SITE_URL + 'swipereaper/']) {
+    await assert.rejects(verifyLive(url), /canonical demo URL/);
+  }
+  await assert.rejects(verifyLive(SITE_URL), /trusted source and manifest/);
 });

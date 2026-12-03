@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 export const REPOSITORY = 'https://github.com/CyberNova2333/swipereaper';
+export const SITE_URL = 'https://swipereaper.cbnv.me/';
 export const COPY_FILES = Object.freeze([
   'module/webroot/app.mjs', 'module/webroot/contract.mjs', 'module/webroot/style.css',
   'public-demo/client.mjs', 'public-demo/entry.mjs', 'public-demo/demo.css',
@@ -7,7 +8,7 @@ export const COPY_FILES = Object.freeze([
   'ASSETS_LICENSES.md', 'IMPLEMENTATION-GUIDE.zh-en.md',
 ]);
 export const GENERATED_FILES = Object.freeze([
-  '.nojekyll', 'index.html', 'demo-info.json', 'public-demo/build-info.mjs',
+  '.nojekyll', 'CNAME', 'index.html', 'demo-info.json', 'public-demo/build-info.mjs',
 ]);
 export const PUBLIC_FILES = Object.freeze([...COPY_FILES, ...GENERATED_FILES].sort());
 export const INPUT_FILES = Object.freeze([...COPY_FILES, 'module/webroot/index.html',

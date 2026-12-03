@@ -13,6 +13,14 @@
   "featured": false,
   "order": 16,
   "repository": "https://github.com/CyberNova2333/swipereaper",
+  "homepage": "https://swipereaper.cbnv.me/",
+  "docsUrl": "https://github.com/CyberNova2333/swipereaper#readme",
+  "demoUrl": "https://swipereaper.cbnv.me/",
+  "demoMode": "sandbox",
+  "demoLabel": {
+    "zh": "WebUI 演示：名单与策略",
+    "en": "WebUI demo: lists and policies"
+  },
   "license": "AGPL-3.0-only",
   "primaryLanguage": "Rust",
   "techStack": [

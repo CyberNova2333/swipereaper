@@ -21,7 +21,7 @@
 
 公开演示共用原生 WebUI 的应用名单、策略和记录页面，使用原创设备样例；搜索、草稿应用、暂停、日志和重置只改变本页内存，刷新后还原。页面不连接 Android、不执行 Root 命令，也不访问真实设备、文件或剪贴板。原生模块安装及其功能保持独立。
 
-构建与默认 GitHub Pages 发布入口见 [公开演示指南](repo-docs/modules/public-demo.md) 和 [手动发布工作流](https://github.com/CyberNova2333/swipereaper/actions/workflows/public-demo.yml)。未完成 DNS 与 HTTPS 核验前，不宣称专属演示域名已上线。完整来源、逐文件摘要及项目许可随静态产物提供。
+[打开公开交互演示](https://swipereaper.cbnv.me/)。构建与 GitHub Pages 发布流程见 [公开演示指南](repo-docs/modules/public-demo.md) 和 [手动发布工作流](https://github.com/CyberNova2333/swipereaper/actions/workflows/public-demo.yml)。完整来源、逐文件摘要及项目许可随静态产物提供；固定域名和 CNAME 同样纳入发布校验。
 
 ## 核心架构与零轮询设计
 
