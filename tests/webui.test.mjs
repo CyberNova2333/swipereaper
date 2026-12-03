@@ -1372,30 +1372,67 @@ test('synchronous PM work is batched after initial data, pauses off-page, and re
 });
 
 test('a late activity snapshot cannot restore entries after a confirmed clear', async () => {
-  const doc = createFakeDoc();
-  const status = makeValidStatus();
-  const gate = deferred();
-  let reading = false;
-  const oldActivity = activitySnapshot(status);
-  const ui = mountApp(doc, async command => {
-    if (command === 'status-lite') return statusLiteSnapshot(status);
-    if (command === 'apps') return makeValidApps();
-    if (command === 'activity') { reading = true; return gate.promise; }
-    if (command === 'clear-logs') { status.history = []; status.logs = []; return { ok: true }; }
-    assert.fail(command);
-  }, { autoPollMs: 0 });
-  try {
-    await waitForUi(() => !doc.getElementById('refresh').disabled);
-    doc.getElementById('tab-logs').click();
-    await waitForUi(() => reading);
-    doc.getElementById('clear-logs').click();
-    doc.getElementById('clear-logs').click();
-    await waitForUi(() => /最近 0 条日志/.test(doc.getElementById('log-count').textContent));
-    gate.resolve(oldActivity);
-    await new Promise(resolve => setTimeout(resolve, 10));
-    assert.doesNotMatch(doc.getElementById('history-list').textContent, /com\.example\.game/);
-    assert.match(doc.getElementById('log-count').textContent, /^最近 0 条日志/);
-  } finally { gate.resolve(oldActivity); ui.destroy(); }
+  for (const order of ['activity-first', 'status-first']) {
+    const doc = createFakeDoc();
+    const status = makeValidStatus();
+    const oldRead = deferred();
+    const postClearStatus = deferred();
+    const oldActivity = activitySnapshot(status);
+    let activityCalls = 0; let statusCalls = 0;
+    let cleared = false; let restoredOldHistory = false;
+    const historyList = doc.getElementById('history-list');
+    const replaceHistory = historyList.replaceChildren.bind(historyList);
+    historyList.replaceChildren = (...args) => {
+      replaceHistory(...args);
+      if (cleared && /com\.example\.game/.test(historyList.textContent)) restoredOldHistory = true;
+    };
+    const ui = mountApp(doc, async command => {
+      if (command === 'status-lite') {
+        statusCalls += 1;
+        if (statusCalls > 1) await postClearStatus.promise;
+        return statusLiteSnapshot(status);
+      }
+      if (command === 'apps') return makeValidApps();
+      if (command === 'activity') {
+        activityCalls += 1;
+        // Only the already-started read can contain the pre-clear snapshot.
+        // Later reads must observe the backend's current, cleared contents.
+        return activityCalls === 1 ? oldRead.promise : activitySnapshot(status);
+      }
+      if (command === 'clear-logs') { status.history = []; status.logs = []; return { ok: true }; }
+      assert.fail(command);
+    }, { autoPollMs: 0 });
+    try {
+      await waitForUi(() => !doc.getElementById('refresh').disabled);
+      doc.getElementById('tab-logs').click();
+      await waitForUi(() => activityCalls === 1);
+      doc.getElementById('clear-logs').click();
+      doc.getElementById('clear-logs').click();
+      await waitForUi(() => /最近 0 条日志/.test(doc.getElementById('log-count').textContent));
+      cleared = true;
+      await waitForUi(() => statusCalls === 2);
+      if (order === 'status-first') {
+        postClearStatus.resolve();
+        await waitForUi(() => !doc.getElementById('refresh').disabled);
+      }
+      oldRead.resolve(oldActivity);
+      // Flush the late read's promise continuations while the next fresh
+      // activity read is still gated, rather than depending on timer delays.
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(activityCalls, 1, order);
+      assert.equal(restoredOldHistory, false, `${order}: late data must never be rendered`);
+      assert.doesNotMatch(historyList.textContent, /com\.example\.game/, order);
+      assert.match(doc.getElementById('log-count').textContent, /^最近 0 条日志/, order);
+
+      if (order === 'activity-first') postClearStatus.resolve();
+      else await ui.syncStatus();
+      await waitForUi(() => activityCalls === 2);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(restoredOldHistory, false, `${order}: a fresh read cannot hide an earlier stale repaint`);
+      assert.doesNotMatch(historyList.textContent, /com\.example\.game/, order);
+      assert.match(doc.getElementById('log-count').textContent, /^最近 0 条日志/, order);
+    } finally { oldRead.resolve(oldActivity); postClearStatus.resolve(); ui.destroy(); }
+  }
 });
 
 test('activity retry clears only its own error and preserves filters, drafts, and newer status failures', async () => {
