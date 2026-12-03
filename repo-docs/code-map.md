@@ -9,7 +9,7 @@
 | `daemon/` | 静态链接 `arm64-v8a` 原生守护进程 | `daemon/src/main.rs`, `logcat.rs`, `scheduler.rs` | 承载零轮询事件监听、鉴权、防抖与 `am force-stop` 主链路 |
 | `module/` | 跨框架安装、启动、Action 开关与 JSON 控制桥 | `module/lib/common.sh`, `control.sh`, `service.sh` | 负责设备端守护进程托管、配置保留升级及读写锁协同 |
 | `module/webroot/` | Material Design 3 + Monet 响应式 WebUI 控制台 | `module/webroot/api.mjs`, `app.mjs`, `index.html` | 向用户暴露运行状态、应用黑白名单编辑与拦截日志查询 |
-| `tests/` | Shell、构建版本/并发打包与 WebUI 测试套件 | `tests/shell_test.sh`, `tests/build_version_test.sh`, `tests/build_pipeline_test.py`, `tests/webui.test.mjs` | 验证脚本安全性、锁恢复、版本一致性、产物发布、协议校验及页面交互状态机 |
+| `tests/` | Shell、控制桥、构建版本/并发打包与 WebUI 测试套件 | `tests/shell_test.sh`, `tests/control_latency_test.py`, `tests/build_version_test.sh`, `tests/build_pipeline_test.py`, `tests/webui.test.mjs` | 验证脚本安全性、锁恢复、读取成本、版本一致性、产物发布、协议校验及页面交互状态机 |
 
 ---
 
@@ -40,7 +40,7 @@
 | 重要代码 | 功能 | 关键符号 | 调用方 / 使用方 |
 | --- | --- | --- | --- |
 | `module/lib/common.sh` | BusyBox 探测、`flock`/`.ctl.lock`、JSON 转义与原子配置读写 | `sr_lock_acquire`, `sr_io_lock_acquire`, `sr_json_quote`, `sr_read_config_snapshot`, `sr_write_config_snapshot`, `sr_write_config_val` | 被 `control.sh`、`service.sh`、`action.sh`、`uninstall.sh` 引入 |
-| `module/control.sh` | WebUI 后端允许列表 CLI 桥接、策略/名单基线比较与批量保存 | `emit_status`, `emit_config_snapshot`, `apply-config`, `apply-lists`, `emit_apps`, `emit_history_json` | 由 WebUI `api.mjs` 通过 `ksu.exec` 调用 |
+| `module/control.sh` | WebUI 后端允许列表 CLI 桥接、策略/名单基线比较与批量保存、轻量状态与按需记录 | `emit_status`, `emit_activity_fields`, `emit_config_snapshot`, `apply-config`, `apply-lists`, `emit_apps`, `emit_history_json` | 由 WebUI `api.mjs` 调用，保留完整 `status` 并增加 `status-lite` / `activity` |
 | `module/customize.sh` | 校验 `arm64-v8a` ABI、初始化 `/data/adb/swipereaper/` 与保留旧配置 | `ABI_ARCH`, `STATE` | 管理器刷入压缩包时由安装框架加载 |
 | `module/service.sh` | 检查启用状态后异步等待开机完成并延迟 10 秒拉起守护 | `SWIPEREAPER_BOOT_DELAY`, `SWIPEREAPER_BOOT_WAIT_MAX` | Root 框架在 `late_start service` 阶段执行 |
 | `module/action.sh` | 管理器 Action 一键启动/暂停守护并输出计数摘要 | `sr_daemon_alive`, `sr_split_history_row` | 用户点击管理器模块 Action 按钮时执行 |
@@ -73,6 +73,7 @@
 | 重要代码 | 功能 | 关键符号 | 调用方 / 使用方 |
 | --- | --- | --- | --- |
 | `tests/shell_test.sh` | 模块脚本隔离集成测试，覆盖配置批量保存/冲突/幂等及 `dash`/`busybox sh` 兼容 | `assert_contains`, mock `swipereaperd` | 本地开发、CI (`checks.yml`) 与 `make test` |
+| `tests/control_latency_test.py` | 隔离慢尾读，验证轻量状态零日志读取、完整状态兼容与读取失败边界 | `Fixture`, `status-lite`, `activity` | 本地开发、CI 与 `make test`，可指定实际 Shell |
 | `tests/build_version_test.sh` | 8 组共享构建版本契约回归 | `sr_resolve_build_version`, `sr_check_module_prop` | 本地、三种 Shell 的 CI 校验与 `make test` |
 | `tests/build_pipeline_test.py` | 真实构建脚本的隔离工具链集成回归 | 并发版本、普通 Cargo 输出、失败/中断、仅守护构建与后续重试 | 本地、三种 Shell 的 CI 校验与 `make test`；无需 NDK/网络 |
 | `tests/webui.test.mjs` | 前端白名单、FIFO/迟到重试、元信息缓存、分页、主题与模拟 DOM 交互测试 | `createFakeDoc`, `FakeElement` | 本地开发、CI 与 `make test` |

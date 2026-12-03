@@ -180,6 +180,16 @@ emit_history_json() {
     done
 }
 
+emit_activity_fields() {
+    printf '"history":['
+    emit_history_json
+    printf '],"logs":['
+    if [ -r "$STATE/swipereaper.log" ] && [ ! -L "$STATE/swipereaper.log" ]; then
+        tail -n 150 "$STATE/swipereaper.log" 2>/dev/null | emit_json_string_array_lines
+    fi
+    printf ']'
+}
+
 emit_imes_json() {
     _sr_raw=$(sr_read_state_raw_field protectedImes 2>/dev/null || true)
     case "$_sr_raw" in
@@ -287,13 +297,12 @@ emit_status() {
     emit_list_csv "$_SR_LIST_WHITE"
     printf '],"blacklist":['
     emit_list_csv "$_SR_LIST_BLACK"
-    printf '],"history":['
-    emit_history_json
-    printf '],"logs":['
-    if [ -r "$STATE/swipereaper.log" ] && [ ! -L "$STATE/swipereaper.log" ]; then
-        tail -n 150 "$STATE/swipereaper.log" 2>/dev/null | emit_json_string_array_lines
+    printf ']'
+    if [ "${1:-full}" = full ]; then
+        printf ','
+        emit_activity_fields
     fi
-    printf ']}\n'
+    printf '}\n'
 }
 
 ensure_protection_query() {
@@ -367,6 +376,17 @@ case "$CMD" in
     status)
         [ "$#" -eq 1 ] || fail_json "参数数量错误"
         emit_status
+        ;;
+    status-lite)
+        [ "$#" -eq 1 ] || fail_json "参数数量错误"
+        emit_status lite
+        ;;
+    activity)
+        [ "$#" -eq 1 ] || fail_json "参数数量错误"
+        read_policy_snapshot
+        printf '{"ok":true,'
+        emit_activity_fields
+        printf '}\n'
         ;;
     apps)
         [ "$#" -eq 1 ] || fail_json "参数数量错误"
@@ -639,6 +659,6 @@ case "$CMD" in
         ok_json "已恢复默认策略配置"
         ;;
     *)
-        fail_json "支持的命令: status | apps | toggle-pause | set-paused | start-daemon | restart-daemon | apply-config | apply-lists | set-config | list-toggle | list-add | list-remove | clear-logs | reset-config"
+        fail_json "支持的命令: status | status-lite | activity | apps | toggle-pause | set-paused | start-daemon | restart-daemon | apply-config | apply-lists | set-config | list-toggle | list-add | list-remove | clear-logs | reset-config"
         ;;
 esac
