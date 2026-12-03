@@ -13,6 +13,8 @@
 
 所有可启动守护进程的交互入口在取得配置锁后重新检查 `disable` / `remove`，等待锁期间发生的禁用或卸载请求也会被尊重。卸载只获取控制锁，不依赖名单事务恢复成功，因此损坏的 pending 不会阻止停止守护进程；未启用清理时保留配置和损坏现场。普通配置读写及重启仍先恢复事务，恢复失败的重启不会先停止旧进程再尝试启动。
 
+Android 常用的 `mksh` 会把通过 `exec N>>file` 保留的描述符设为执行外部命令时关闭；因此合法的 FD `flock` 也可能收到 `EBADF`，不能只根据旧探测失败就判断设备缺少工具。`_sr_flock_exec` 在真正执行外部锁命令时显式导出固定 FD 7、8、9，能力探测、加锁与解锁共用同一路径。探测仍要求第二次独立打开同一文件后竞争失败，拒绝 no-op 和将数字当成路径的实现。真实 `mksh` 与 util-linux / toybox 的隔离回归已覆盖修复前失败、修复后互斥及解锁；这不等于用户手机验收，也不改变真正缺少 FD 锁时的保守拒绝行为。
+
 ## WebUI 白名单桥接与合法特性组合路由
 
 前端 [module/webroot/api.mjs](../../module/webroot/api.mjs) 通过 [kernelsu.mjs](../../module/webroot/vendor/kernelsu.mjs) 的 `exec` 桥接调用 `/system/bin/sh /data/adb/modules/swipereaper/control.sh`，所有指令与参数在前端 `buildCommand` 与后端 `control.sh` 两侧实施严格对等校验（零 `eval`、禁止未引号展开、拒绝 `0x00–0x1F` 控制字符与注入符号）。

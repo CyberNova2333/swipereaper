@@ -470,6 +470,20 @@ sr_stop_daemon() {
     return 0
 }
 
+# mksh marks descriptors opened by `exec N>file` close-on-exec. Re-export only
+# the requested lock descriptor on the actual external command; a redirection
+# on a shell-function call does not make its child commands inherit that fd.
+_sr_flock_exec() {
+    _sr_flock_exec_fd=$1
+    shift
+    case "$_sr_flock_exec_fd" in
+        7) "$@" 7>&7 ;;
+        8) "$@" 8>&8 ;;
+        9) "$@" 9>&9 ;;
+        *) return 2 ;;
+    esac
+}
+
 _sr_probe_flock() (
     umask 077
     _sr_probe_dir=$(mktemp -d "$STATE/.flock-probe.XXXXXX" 2>/dev/null) || exit 1
@@ -477,13 +491,13 @@ _sr_probe_flock() (
     trap 'exit 1' INT TERM HUP
     cd "$_sr_probe_dir" || exit 1
     exec 9>>probe || exit 1
-    "$@" -x -n 9 >/dev/null 2>&1 || exit 1
+    _sr_flock_exec 9 "$@" -x -n 9 >/dev/null 2>&1 || exit 1
     # A second open file description must fail to acquire the same lock. This
     # rejects commands that accept the syntax but treat 9 as a pathname/no-op.
-    if (exec 9>&-; exec 9>>probe; "$@" -x -n 9 >/dev/null 2>&1); then
+    if (exec 9>&-; exec 9>>probe; _sr_flock_exec 9 "$@" -x -n 9 >/dev/null 2>&1); then
         exit 1
     fi
-    "$@" -u 9 >/dev/null 2>&1
+    _sr_flock_exec 9 "$@" -u 9 >/dev/null 2>&1
 )
 
 _sr_has_flock() {
@@ -507,9 +521,11 @@ _sr_has_flock() {
 
 _sr_run_flock() {
     _sr_has_flock || return 127
+    _sr_flock_target=
+    for _sr_flock_arg in "$@"; do _sr_flock_target=$_sr_flock_arg; done
     case "$_SR_FLOCK_IMPL" in
-        busybox) "$SR_BB" flock "$@" ;;
-        standalone) "$_SR_FLOCK_BIN" "$@" ;;
+        busybox) _sr_flock_exec "$_sr_flock_target" "$SR_BB" flock "$@" ;;
+        standalone) _sr_flock_exec "$_sr_flock_target" "$_SR_FLOCK_BIN" "$@" ;;
         *) return 127 ;;
     esac
 }

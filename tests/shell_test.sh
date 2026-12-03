@@ -132,6 +132,55 @@ assert_contains() {
     esac
 }
 
+echo "==> 0. Test inherited lock descriptors and actual contention"
+# Run the real selected interpreter, especially mksh: its persistent exec FDs
+# are close-on-exec unless exported on the final external flock invocation.
+cat > "$TMP_ROOT/descriptor-lock-runner" <<'EOF'
+. "$SWIPEREAPER_MODDIR/lib/common.sh"
+if [ "${SR_TEST_FLOCK_PROVIDER:-default}" = toybox ]; then
+    SR_BB=""
+    SR_BB_APPLETS=""
+fi
+_sr_has_flock || exit 1
+_test_lock="$STATE/descriptor-$1.lock"
+case "$1" in
+    7) exec 7>>"$_test_lock" ;;
+    8) exec 8>>"$_test_lock" ;;
+    9) exec 9>>"$_test_lock" ;;
+    *) exit 2 ;;
+esac
+_sr_run_flock -x -n "$1" || exit 3
+python3 - "$_test_lock" <<'PY'
+import fcntl,sys
+with open(sys.argv[1], 'a') as handle:
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        raise AssertionError('the parent descriptor must retain the lock after flock exits')
+PY
+_test_result=$?
+[ "$_test_result" = 0 ] || exit "$_test_result"
+_sr_run_flock -u "$1" || exit 4
+python3 - "$_test_lock" <<'PY'
+import fcntl,sys
+with open(sys.argv[1], 'a') as handle:
+    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+PY
+EOF
+for _test_fd in 7 8 9; do
+    sr_test_shell "$TMP_ROOT/descriptor-lock-runner" "$_test_fd"
+done
+if _test_toybox=$(command -v toybox 2>/dev/null); then
+    mkdir "$TMP_ROOT/toybox-bin"
+    ln -s "$_test_toybox" "$TMP_ROOT/toybox-bin/flock"
+    for _test_fd in 7 8 9; do
+        PATH="$TMP_ROOT/toybox-bin:$PATH" SR_TEST_FLOCK_PROVIDER=toybox \
+            sr_test_shell "$TMP_ROOT/descriptor-lock-runner" "$_test_fd"
+    done
+fi
+
 echo "==> 1. Test customize.sh initializes config without overwriting and rejects symlinks"
 MODPATH="$MOD_DIR" ARCH="arm64" sr_test_shell "$MOD_DIR/customize.sh" >/dev/null
 test -f "$STATE_DIR/config.conf"
@@ -1517,10 +1566,18 @@ test ! -d "$STATE_DIR/.ctl.lock"
 # An executable named flock may not implement file-descriptor locking.
 cat > "$MOCK_BIN/flock" <<'EOF'
 #!/usr/bin/env sh
+if [ "${MOCK_FLOCK_EXIT:-2}" = path-only ]; then
+    python3 - "$@" <<'PY'
+import fcntl,sys
+with open(sys.argv[-1], 'a') as handle:
+    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+PY
+    exit $?
+fi
 exit "${MOCK_FLOCK_EXIT:-2}"
 EOF
 chmod +x "$MOCK_BIN/flock"
-for MOCK_FLOCK_EXIT in 0 2; do
+for MOCK_FLOCK_EXIT in 0 2 path-only; do
 MOCK_FLOCK_EXIT="$MOCK_FLOCK_EXIT" PATH="$MOCK_BIN:$PATH" sr_test_shell -c '
     . "$1/lib/common.sh"
     SR_BB=""
