@@ -330,8 +330,10 @@ sr_is_core_protected() {
             return 0
             ;;
     esac
-    _sr_hm=$(sr_detect_hidden_magisk 2>/dev/null || true)
-    [ -n "$_sr_hm" ] && [ "$_sr_chk" = "$_sr_hm" ] && return 0
+    # Keep the request-local cache in this shell. Command substitution here
+    # would fork once for every ordinary package emitted by the apps endpoint.
+    sr_detect_hidden_magisk >/dev/null 2>&1 || true
+    [ -n "$_SR_HIDDEN_MAGISK" ] && [ "$_sr_chk" = "$_SR_HIDDEN_MAGISK" ] && return 0
     return 1
 }
 
