@@ -17,6 +17,8 @@
 
 ## Review Audit
 
+本轮代码安全与可靠性结果另见[2026-12-03 循环审查报告](../modules/security-and-reliability-review-2026-12-03.md)。指南已同步严格策略来源、内部暂停/恢复、legacy 与初始化名单锁、异常卸载、退出唤醒、损坏历史保留及构建互斥/原子发布，并继续区分宿主验证与 Android 真机结果。
+
 | Review question | Result | Evidence | Follow-up |
 | --- | --- | --- | --- |
 | 读者能否用一句话复述主流程的难点？ | 通过 | [一次真实划卡的端到端运行跟踪](../walkthroughs/one-real-run.md) 开篇明确点出 UID 鉴权、内部迁移排错、切回取消与音频豁免压力 | 无需调整 |

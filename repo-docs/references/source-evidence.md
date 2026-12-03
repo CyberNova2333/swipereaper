@@ -14,6 +14,8 @@
 
 ## 覆盖范围与反证检查
 
+2026-12-03 的新一轮完整审查记录见[安全与可靠性循环审查](../modules/security-and-reliability-review-2026-12-03.md)：从 `ad3c1f0` 出发，独立阅读、隔离复现、修复及交叉复审关闭 12 类问题。第二轮继续补齐文件指纹、损坏配置、旧名单/初始化读写锁，以及构建目标类型与 HUP 清理；最终 Rust 67/67、WebUI 28/28、三种 Shell 回归与构建原例复验通过。具体执行环境、证据和平台中断边界以该报告为准。
+
 - **已覆盖路径**：`daemon/`、`module/`（第一方脚本与 `webroot/{index.html,style.css,api.mjs,app.mjs}`）、`tests/`、`scripts/version.sh`、`build.sh`、`Makefile`、`.github/` 与根目录元数据/许可文件。
 - **未深入追踪或排除路径**：`module/webroot/vendor/kernelsu.mjs` 为原样保留的第三方上游文件（`Apache-2.0`），仅核对导入接口未改写逻辑；Android 真机运行时行为（`logcat` / `dumpsys` / `am`）在未连接真机环境下通过单元测试替身（Mock）与 NDK `_Static_assert` 覆盖。
 - **关键反证检查（Falsifying Check）**：若在旧版或定制 ROM 上 `logcat` 拒绝 `-v threadtime,uid` 且未输出 UID 列，[daemon/src/logcat.rs](../../daemon/src/logcat.rs) 保持 UID 鉴权要求并退避重连。若没有明确活动移除请求、最终也仅有无原因旧事件、通用 `removeTask` 或未知 `reason`，不调度强停；新增兼容必须核实该系统的完整调用路径，并对照 Home、应用切换、内部清理与实际卡片移除样本，不能只凭字符串名称放宽规则。
