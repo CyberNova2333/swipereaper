@@ -11,6 +11,9 @@
 | 白名单模式 (`MODE=whitelist`) | 识别划卡后的默认动作是“放行名单内应用，强停其余所有非受保护第三方应用”；若同时开启允许强停系统应用，则仅额外强停写入黑名单中的非核心系统应用 | [Root 生命周期脚本与 WebUI 桥接](modules/module-lifecycle-and-webui.md) |
 | 黑名单模式 (`MODE=blacklist`) | 默认动作是“仅强停明确写入黑名单的应用”，其余第三方与系统应用在划卡后均不受影响 | [事件流鉴权、防抖与保护机制](modules/event-stream-and-guard.md) |
 | 控制桥接脚本 (`control.sh`) | Root 模块的命令行控制桥接后端（`module/control.sh`），同时服务于 `action.sh` 与 WebUI，负责状态查询、暂停/恢复切换、名单/配置原子读写与历史查询 | [Root 生命周期脚本与 WebUI 桥接](modules/module-lifecycle-and-webui.md) |
+| `status-lite` | 只读取运行状态、配置与两份名单的轻量接口；首页及普通同步使用，省略历史和日志 | [Root 生命周期脚本与 WebUI 桥接](modules/module-lifecycle-and-webui.md) |
+| `activity` | 日志页按需读取最近历史与日志的接口；与策略/名单草稿分开缓存 | [Root 生命周期脚本与 WebUI 桥接](modules/module-lifecycle-and-webui.md) |
+| 原生 `spawn` | 宿主提供的异步命令执行桥；收到真实退出事件后才释放 FIFO，缺少能力时使用原有 `exec` | [Root 生命周期脚本与 WebUI 桥接](modules/module-lifecycle-and-webui.md) |
 | WebUI 控制逻辑 (`app.mjs`) | 独立浏览器端模块（`module/webroot/app.mjs`），负责 Monet 极性探测、三页签状态管理、分页与差异渲染，并通过 `api.mjs` 调用控制桥接脚本 | [Root 生命周期脚本与 WebUI 桥接](modules/module-lifecycle-and-webui.md) |
 | 命令执行特征 (`AndroidExecutor`) | `daemon/src/scheduler.rs` 定义的 Android 命令执行抽象，将真实 `am`/`cmd` 调用与延迟防抖及强停调度解耦，便于宿主机单元测试注入桩实现 | [事件流鉴权、防抖与保护机制](modules/event-stream-and-guard.md) |
 | 系统 UID 门禁 | 守护进程借助 `logcat -v threadtime,uid` 校验每条事件日志的发送者身份，只承认 UID 为 `1000` 或 `system` 的系统进程消息，防止普通应用自行调用事件日志接口发起伪造 | [事件流鉴权、防抖与保护机制](modules/event-stream-and-guard.md) |

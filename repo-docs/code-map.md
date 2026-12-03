@@ -39,7 +39,7 @@
 
 | 重要代码 | 功能 | 关键符号 | 调用方 / 使用方 |
 | --- | --- | --- | --- |
-| `module/lib/common.sh` | BusyBox 探测、`flock`/`.ctl.lock`、JSON 转义与原子配置读写 | `sr_lock_acquire`, `sr_io_lock_acquire`, `sr_json_quote`, `sr_read_config_snapshot`, `sr_write_config_snapshot`, `sr_write_config_val` | 被 `control.sh`、`service.sh`、`action.sh`、`uninstall.sh` 引入 |
+| `module/lib/common.sh` | BusyBox 探测、mksh FD 锁兼容、`flock`/`.ctl.lock`、JSON 转义与原子配置读写 | `_sr_flock_exec`, `sr_lock_acquire`, `sr_io_lock_acquire`, `sr_json_quote`, `sr_read_config_snapshot`, `sr_write_config_snapshot`, `sr_write_config_val` | 被 `control.sh`、`service.sh`、`action.sh`、`uninstall.sh` 引入 |
 | `module/control.sh` | WebUI 后端允许列表 CLI 桥接、策略/名单基线比较与批量保存、轻量状态与按需记录 | `emit_status`, `emit_activity_fields`, `emit_config_snapshot`, `apply-config`, `apply-lists`, `emit_apps`, `emit_history_json` | 由 WebUI `api.mjs` 调用，保留完整 `status` 并增加 `status-lite` / `activity` |
 | `module/customize.sh` | 校验 `arm64-v8a` ABI、初始化 `/data/adb/swipereaper/` 与保留旧配置 | `ABI_ARCH`, `STATE` | 管理器刷入压缩包时由安装框架加载 |
 | `module/service.sh` | 检查启用状态后异步等待开机完成并延迟 10 秒拉起守护 | `SWIPEREAPER_BOOT_DELAY`, `SWIPEREAPER_BOOT_WAIT_MAX` | Root 框架在 `late_start service` 阶段执行 |
@@ -57,7 +57,7 @@
 
 | 重要代码 | 功能 | 关键符号 | 调用方 / 使用方 |
 | --- | --- | --- | --- |
-| `module/webroot/api.mjs` | FIFO 串行命令桥、策略/名单输入与快照校验、元信息/图标解析 | `buildCommand`, `createApiClient`, `validateStatus`, `validateLists`, `validateListsSnapshot`, `enrichAppMeta` | 被 `app.mjs` 导入并被 `tests/webui.test.mjs` 测试 |
+| `module/webroot/api.mjs` | 原生异步能力选择、FIFO 串行命令桥、快照校验、分批元信息/图标解析 | `buildCommand`, `createBridgeExecutor`, `createApiClient`, `validateStatusLite`, `validateActivity`, `validateListsSnapshot`, `yieldToUi`, `enrichAppMeta` | 被 `app.mjs` 导入并被 `tests/webui.test.mjs` 测试；缺少 spawn 时兼容 exec |
 | `module/webroot/app.mjs` | 三页签与独立名单/策略草稿、分别应用/刷新、Monet 极性探测、APP 卡片分页与系统显隐过滤 | `mountApp`, `applyConfigDraft`, `applyListsDraft`, `acceptStatus`, `reconcileAppsWithStatus`, `resolveAppRowState` | 由 `index.html` 加载运行 |
 | `module/webroot/index.html` | 应用名单、记录和策略三页结构、各配置页底部操作条与严格 CSP（含 `ksu:` 图标） | `panel-apps`, `lists-actions`, `apps-options-menu`, `panel-policy`, `config-actions` | 宿主 WebUI 容器入口 |
 | `module/webroot/style.css` | MD3 色彩变量、Monet 兼容与 pre-`color-mix()` 回退样式 | `data-theme`, `data-monet` | 由 `index.html` 引入 |
@@ -72,11 +72,11 @@
 
 | 重要代码 | 功能 | 关键符号 | 调用方 / 使用方 |
 | --- | --- | --- | --- |
-| `tests/shell_test.sh` | 模块脚本隔离集成测试，覆盖配置批量保存/冲突/幂等及 `dash`/`busybox sh` 兼容 | `assert_contains`, mock `swipereaperd` | 本地开发、CI (`checks.yml`) 与 `make test` |
+| `tests/shell_test.sh` | 模块脚本隔离集成测试，覆盖配置批量保存/冲突/幂等及 `dash`/`busybox sh`/`mksh` 兼容 | `assert_contains`, FD 7/8/9 竞争、mock `swipereaperd` | 本地开发、四种 Shell 的 CI (`checks.yml`) 与 `make test` |
 | `tests/control_latency_test.py` | 隔离慢尾读，验证轻量状态零日志读取、完整状态兼容与读取失败边界 | `Fixture`, `status-lite`, `activity` | 本地开发、CI 与 `make test`，可指定实际 Shell |
 | `tests/build_version_test.sh` | 8 组共享构建版本契约回归 | `sr_resolve_build_version`, `sr_check_module_prop` | 本地、三种 Shell 的 CI 校验与 `make test` |
 | `tests/build_pipeline_test.py` | 真实构建脚本的隔离工具链集成回归 | 并发版本、普通 Cargo 输出、失败/中断、仅守护构建与后续重试 | 本地、三种 Shell 的 CI 校验与 `make test`；无需 NDK/网络 |
-| `tests/webui.test.mjs` | 前端白名单、FIFO/迟到重试、元信息缓存、分页、主题与模拟 DOM 交互测试 | `createFakeDoc`, `FakeElement` | 本地开发、CI 与 `make test` |
+| `tests/webui.test.mjs` | 前端白名单、spawn/FIFO/迟到重试、同步桥延迟、按需活动、元信息暂停续跑、草稿和模拟 DOM 交互 | `createFakeDoc`, `FakeElement`, 原生回调与同步 PM 夹具 | 本地开发、CI 与 `make test` |
 
 ---
 

@@ -17,7 +17,9 @@ Android 常用的 `mksh` 会把通过 `exec N>>file` 保留的描述符设为执
 
 ## WebUI 白名单桥接与合法特性组合路由
 
-前端 [module/webroot/api.mjs](../../module/webroot/api.mjs) 通过 [kernelsu.mjs](../../module/webroot/vendor/kernelsu.mjs) 的 `exec` 桥接调用 `/system/bin/sh /data/adb/modules/swipereaper/control.sh`，所有指令与参数在前端 `buildCommand` 与后端 `control.sh` 两侧实施严格对等校验（零 `eval`、禁止未引号展开、拒绝 `0x00–0x1F` 控制字符与注入符号）。
+前端 [module/webroot/api.mjs](../../module/webroot/api.mjs) 调用 `/system/bin/sh /data/adb/modules/swipereaper/control.sh`，所有指令与参数在前端 `buildCommand` 与后端 `control.sh` 两侧实施严格对等校验（零 `eval`、禁止未引号展开、拒绝 `0x00–0x1F` 控制字符与注入符号）。`createBridgeExecutor` 在宿主提供原生 `spawn` 时优先使用它；缺少该能力才调用未修改的 [kernelsu.mjs](../../module/webroot/vendor/kernelsu.mjs) `exec`。已调用 `spawn` 后的失败不会通过另一接口重发命令，防止写入重复执行。
+
+BakaSU 的[原生桥实现](https://github.com/Baka-SU/BakaSU/blob/8f80c0678b562177ebd96ac7a5b5310e6a21cb72/manager/app/src/main/java/org/bakasu/bakasu/ui/webui/WebViewInterface.kt)即使为 `exec` 传入回调，也会同步等 Shell 命令结束；`spawn` 将命令异步入队。第一方适配器在进入原生代码前注册逐行 stdout/stderr 和退出接收器，只在实际 `exit` 后结算执行器。单独 `error`、页面超时和输出超限都不提前释放 FIFO；非零退出后短暂保留接收器，兼容紧随其后的错误通知。创建 Root shell 仍可能同步耗时，缺少 `spawn` 的宿主也仍受单次同步查询耗时影响。
 
 针对真实使用场景中最容易被忽视的组合与并发问题，桥接层与 [module/webroot/app.mjs](../../module/webroot/app.mjs) 采取了如下约束：
 
@@ -27,6 +29,12 @@ Android 常用的 `mksh` 会把通过 `exec N>>file` 保留的描述符设为执
 | 在 `whitelist` 下尝试手动添加 `com.android.systemui` 或当前桌面 | `api.mjs` (`isCoreProtectedPackage`) + `control.sh` (`sr_is_core_protected`) | 前端拒绝新增；直接调用 `apply-lists` 或旧 `list-add`/`list-toggle` 新增同样返回失败 JSON | 若该包此前已误入配置文件（`checked && locked`），界面可暂存移出并统一 `apply-lists`；旧 CLI `list-remove` 保留清理兼容 |
 | 用户编辑名单或策略时发生 15s 状态刷新，或提交后桥接响应延迟 | `api.mjs` (`createApiClient` FIFO `queueTail`) + `app.mjs` 两套草稿、提交代数与刷新版本检查 | 编辑只更新本页草稿；Root 请求等待前一条 `executor` 实际结算，前端超时不会放开后台并发；一个页面应用或刷新不丢弃另一个页面的草稿 | 响应与排队超时分别提示并保留草稿；名单和策略批量提交均携带明确目标与基线，迟到成功后同目标重试不会反转结果；暂停使用 `set-paused true/false` |
 | 宿主设备安装 450+ 个应用且系统内置 600+ 包导致列表过长 | `control.sh` (`emit_apps` 逐包循环使用 Shell `case`) + `app.mjs` 卡片分页与 `enrichAppMeta` 分片 | `control.sh` 的逐包匹配与 JSON 输出循环不为每项派生 `sed`/`tr`，默认隐藏系统应用，每次展示 200 张 APP 卡片并提供“加载更多”、选项排序、异步图标（`ksu://icon/`）与元信息填充 | 若包信息或图标接口不可用（例如浏览器桌面预览或部分宿主版本），自动降级显示包名与色调首字母图标；手动刷新重新查询元信息，普通操作复用缓存，移除包的缓存会回收 |
+
+## 首次加载与页签响应
+
+首页初次连接和普通状态同步使用 `status-lite`，先显示运行状态、配置和两份名单，再取得应用列表。历史与日志使用独立的 `activity` 缓存，只在日志页需要时读取；15 秒内复用缓存，同类在途请求去重。切页立即显示已有数据，不等待 Root 请求；查询成功只清除该查询自己留下的错误提示，保留期间发生的其他错误。
+
+应用列表读取前、日志页查询前和每次同步包元信息调用前，通过 `requestAnimationFrame` 后的任务让出绘制机会，并设置后台兜底。元信息默认每批 12 包，异常拆分重试也逐次让出；离开应用页或隐藏文档时中止后续批次，回来只补未缓存的包。元信息引发的卡片更新按 32ms 合并，隐藏页不重建列表。日志清空成功后增加独立提交序号，旧的活动响应不能重新填回已清空内容。
 
 ## 两页草稿、底部应用与刷新
 
@@ -72,11 +80,16 @@ Android 常用的 `mksh` 会把通过 `exec N>>file` 保留的描述符设为执
 
 - WebUI 端 `module/webroot/index.html` 保留 `style-src 'self' 'unsafe-inline'` CSP，兼容宿主动态注入 Monet 颜色或安全区变量；`img-src` 中的 `ksu:` 支持宿主应用图标。[module/webroot/style.css](../../module/webroot/style.css) 保留 Android 10–12（WebView `< 111`）的 pre-`color-mix()` 回退。纵向应用筛选区单独取消搜索容器原有 `flex-basis: 200px`，让搜索行按输入框的 40px 高度排列，日志横向搜索仍保留弹性宽度。
 - 策略页延迟输入框以 `step=1` 接受任意合法整数；原生浏览器验证补充模拟 DOM 无法发现的表单约束和布局检查。两页底部按钮不悬浮覆盖应用卡片。
-- 本页所述脚本并发锁、450 包规模性能、WebUI 白名单/黑名单路由与 FIFO 请求队列可通过以下两项宿主测试验证：
+- 本页所述脚本并发锁、轻量读取、WebUI 白名单/黑名单路由与 FIFO 请求队列可通过以下宿主测试验证；CI 安装真实 `mksh` 与 `toybox`，避免只用 dash/ash 代替 Android Shell 兼容验证：
 
 ```sh
 sh tests/shell_test.sh && dash tests/shell_test.sh && busybox sh tests/shell_test.sh
+mksh tests/shell_test.sh
+python3 tests/control_latency_test.py sh
+python3 tests/control_latency_test.py mksh
 node --test tests/webui.test.mjs
 ```
+
+2026-12-03 的受控 Edge 移动视口对照使用 `b4a9bc1` 作为旧前端：完整状态模拟同步 550ms、轻量状态 25ms、应用枚举 400ms，元信息每包同步 2ms。首次观察到连接状态的 rAF 从 965.7ms 变为 47.7ms，计划在 100ms 发出的切页输入额外等待从 867.8ms 变为 0.2ms；单次 PM 最大连续调用从 80.0ms 变为 24.1ms。切离应用页后修复版的元信息调用与隐藏列表重绘均为 0，返回后 180 包继续加载，各场景命令最大并发为 1。这些数字只验证受控调度与桥接路径，未模拟真实 Root shell 创建成本，不能作为用户手机性能承诺。
 
 证据状态：除特别标注外，本页基于当前源码已确认。

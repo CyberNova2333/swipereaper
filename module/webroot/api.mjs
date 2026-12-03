@@ -4,6 +4,8 @@ const CONTROL = '/system/bin/sh /data/adb/modules/swipereaper/control.sh';
 const VALID_PKG_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/;
 const VALID_SIMPLE_CMDS = new Set([
   'status',
+  'status-lite',
+  'activity',
   'apps',
   'toggle-pause',
   'start-daemon',
@@ -214,7 +216,7 @@ export function buildCommand(command, args = []) {
   throw new Error('无效的操作或参数');
 }
 
-export function validateStatus(data) {
+export function validateStatusLite(data) {
   if (
     !data ||
     data.ok !== true ||
@@ -236,16 +238,29 @@ export function validateStatus(data) {
     !Array.isArray(data.whitelist) ||
     !data.whitelist.every(x => typeof x === 'string') ||
     !Array.isArray(data.blacklist) ||
-    !data.blacklist.every(x => typeof x === 'string') ||
-    !Array.isArray(data.history) ||
-    !data.history.every(item => item && typeof item === 'object' && typeof item.pkg === 'string') ||
-    !Array.isArray(data.logs) ||
-    !data.logs.every(line => typeof line === 'string')
+    !data.blacklist.every(x => typeof x === 'string')
   ) {
     throw new Error('模块状态格式不正确，请确认模块安装完整');
   }
   validateConfigSnapshot(data);
   validateListsSnapshot({ ...data.config, whitelist: data.whitelist, blacklist: data.blacklist }, { bounded: false });
+  return data;
+}
+
+export function validateActivity(data) {
+  if (!data || data.ok !== true
+      || !Array.isArray(data.history)
+      || !data.history.every(item => item && typeof item === 'object' && typeof item.pkg === 'string')
+      || !Array.isArray(data.logs)
+      || !data.logs.every(line => typeof line === 'string')) {
+    throw new Error('事件与日志格式不正确，请确认模块安装完整');
+  }
+  return data;
+}
+
+export function validateStatus(data) {
+  validateStatusLite(data);
+  validateActivity(data);
   return data;
 }
 
@@ -293,6 +308,33 @@ export function getAppIconUrl(pkg) {
   return `ksu://icon/${encodeURIComponent(pkg)}`;
 }
 
+export function yieldToUi() {
+  // A Promise/microtask alone does not let a WebView paint before a blocking
+  // JavascriptInterface call. Run the next bridge task after a frame instead.
+  if (typeof globalThis.requestAnimationFrame !== 'function'
+      || globalThis.document?.visibilityState === 'hidden') {
+    return new Promise(resolve => setTimeout(resolve, 0));
+  }
+  return new Promise(resolve => {
+    let frame;
+    let task;
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(fallback);
+      clearTimeout(task);
+      if (frame !== undefined && typeof globalThis.cancelAnimationFrame === 'function') {
+        globalThis.cancelAnimationFrame(frame);
+      }
+      resolve();
+    };
+    // A visibility change must not strand a request in a suspended rAF queue.
+    const fallback = setTimeout(finish, 50);
+    frame = globalThis.requestAnimationFrame(() => { task = setTimeout(finish, 0); });
+  });
+}
+
 function normalizePackageMeta(info) {
   if (!info || !info.packageName || info.error) return null;
   const label = typeof info.appLabel === 'string' ? info.appLabel.trim() : '';
@@ -308,8 +350,12 @@ function normalizePackageMeta(info) {
   return { label, versionName, versionCode, uid, isSystem };
 }
 
-function extractMetaFromSlice(slice, map) {
+async function extractMetaFromSlice(slice, map, yieldTick, signal) {
   if (slice.length === 0) return;
+  // JavascriptInterface metadata calls are synchronous in Android WebViews.
+  // Yield before every bridge call, including retries, so paint/input can run.
+  await yieldTick();
+  if (signal?.aborted) return;
   try {
     const infos = querySliceViaBridge(slice);
     if (Array.isArray(infos)) {
@@ -320,10 +366,11 @@ function extractMetaFromSlice(slice, map) {
     }
   } catch {
     if (slice.length === 1) return;
-    // Binary-split failing batches so one uninstalled manual package does not drop 39 valid entries.
+    // A missing package must not discard the rest of the batch. Split recovery
+    // also yields; an unsupported host must not monopolize a single UI task.
     const mid = Math.floor(slice.length / 2);
-    extractMetaFromSlice(slice.slice(0, mid), map);
-    extractMetaFromSlice(slice.slice(mid), map);
+    await extractMetaFromSlice(slice.slice(0, mid), map, yieldTick, signal);
+    if (!signal?.aborted) await extractMetaFromSlice(slice.slice(mid), map, yieldTick, signal);
   }
 }
 
@@ -342,8 +389,8 @@ export async function enrichAppMeta(pkgList, options = {}) {
     : pkgList.filter(pkg => typeof pkg === 'string' && pkg);
   if (pending.length === 0) return map;
 
-  const batchSize = Number.isInteger(options.batchSize) && options.batchSize > 0 ? options.batchSize : 40;
-  const yieldTick = options.yieldFn || (() => new Promise(resolve => setTimeout(resolve, 0)));
+  const batchSize = Number.isInteger(options.batchSize) && options.batchSize > 0 ? options.batchSize : 12;
+  const yieldTick = options.yieldFn || yieldToUi;
   const signal = options.signal;
   const onBatch = typeof options.onBatch === 'function' ? options.onBatch : null;
 
@@ -351,15 +398,12 @@ export async function enrichAppMeta(pkgList, options = {}) {
     if (signal?.aborted) break;
     const slice = pending.slice(i, i + batchSize);
     const batchMap = new Map();
-    extractMetaFromSlice(slice, batchMap);
+    await extractMetaFromSlice(slice, batchMap, yieldTick, signal);
     for (const [pkg, meta] of batchMap.entries()) {
       map.set(pkg, meta);
     }
     if (onBatch && batchMap.size > 0 && !signal?.aborted) {
       onBatch(batchMap);
-    }
-    if (i + batchSize < pending.length && !signal?.aborted) {
-      await yieldTick();
     }
   }
   return map;
@@ -386,9 +430,79 @@ export async function enrichAppLabels(pkgList, options = {}) {
   return labels;
 }
 
+let spawnCallbackCounter = 0;
+
+export function createBridgeExecutor(fallback = exec) {
+  return command => {
+    const bridge = globalThis.ksu;
+    if (typeof bridge?.spawn !== 'function') return fallback(command);
+    // Some hosts synchronously block in exec(), even though its JS wrapper
+    // returns a Promise. Their spawn interface queues the native shell job.
+    // Never replay a failed spawn through exec: it could duplicate a write.
+    return new Promise((resolve, reject) => {
+      const scope = globalThis.window || globalThis;
+      let callbackName;
+      do { callbackName = `swipereaper_spawn_${Date.now()}_${spawnCallbackCounter++}`; }
+      while (Object.prototype.hasOwnProperty.call(scope, callbackName));
+      const stdout = [];
+      const stderr = [];
+      let outputLength = 0;
+      let outputError = null;
+      let bridgeError = null;
+      let exited = false;
+      let cleanupTimer;
+      const cleanup = () => {
+        clearTimeout(cleanupTimer);
+        if (scope[callbackName] === callback) delete scope[callbackName];
+      };
+      const append = (target, event, value) => {
+        if (event !== 'data' || exited || outputError) return;
+        const line = String(value ?? '');
+        outputLength += line.length + 1;
+        if (outputLength > 4 * 1024 * 1024) {
+          outputError = new Error('模块响应过大，请刷新后重试');
+          return;
+        }
+        target.push(line);
+      };
+      const callback = {
+        stdout: { emit: (event, value) => append(stdout, event, value) },
+        stderr: { emit: (event, value) => append(stderr, event, value) },
+        emit(event, value) {
+          if (event === 'error') {
+            if (exited) cleanup();
+            else bridgeError = value instanceof Error ? value : new Error(String(value?.message || value || 'Root 进程发生错误'));
+            // Error notification alone does not confirm process termination.
+            return;
+          }
+          if (event !== 'exit' || exited) return;
+          exited = true;
+          const errno = Number.isInteger(Number(value)) ? Number(value) : -1;
+          if (errno === 0) cleanup();
+          else {
+            // BakaSU emits error immediately after a nonzero exit. Keep a
+            // short-lived no-op receiver for that event, then remove it even
+            // on hosts which send only exit. It cannot release FIFO twice.
+            cleanupTimer = setTimeout(cleanup, 1000);
+            cleanupTimer?.unref?.();
+          }
+          if (outputError) reject(outputError);
+          else if (bridgeError && errno === 0) reject(bridgeError);
+          else resolve({ errno, stdout: stdout.join('\n'), stderr: stderr.join('\n') || bridgeError?.message || '' });
+        },
+      };
+      // Install every receiver before entering native code: callbacks may run
+      // synchronously or the bridge may throw before it returns a child.
+      scope[callbackName] = callback;
+      try { bridge.spawn(command, '[]', '{}', callbackName); }
+      catch (error) { cleanup(); reject(error); }
+    });
+  };
+}
+
 export function createApiClient(
   executor,
-  hasBridge = () => Boolean(globalThis.ksu && typeof globalThis.ksu.exec === 'function'),
+  hasBridge = () => Boolean(globalThis.ksu && (typeof globalThis.ksu.exec === 'function' || typeof globalThis.ksu.spawn === 'function')),
   options = {},
 ) {
   const timeoutMs =
@@ -423,6 +537,8 @@ export function createApiClient(
       throw error;
     }
     if (command === 'status') return validateStatus(data);
+    if (command === 'status-lite') return validateStatusLite(data);
+    if (command === 'activity') return validateActivity(data);
     if (command === 'apps') return validateApps(data);
     if (command === 'apply-config') {
       if (data.ok !== true || typeof data.changed !== 'boolean') throw new Error('模块未确认配置保存成功');
@@ -487,4 +603,4 @@ export function createApiClient(
   };
 }
 
-export const call = createApiClient(exec);
+export const call = createApiClient(createBridgeExecutor());

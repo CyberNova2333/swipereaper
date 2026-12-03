@@ -9,6 +9,7 @@ import {
   getAppIconUrl,
   isCoreProtectedPackage,
   isValidPackageName,
+  yieldToUi,
 } from './api.mjs';
 
 const LOG_ALERT_RE = /(error|fail|failed|timeout|warn|警告|失败|异常|超时)/i;
@@ -580,6 +581,12 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     syncing: false,
     syncInFlight: false,
     appsLoading: false,
+    appsNeedRender: true,
+    activity: null,
+    activityLoading: false,
+    activityError: '',
+    activityCommitSeq: 0,
+    lastActivitySec: 0,
     activeTab: 'panel-apps',
     clearArmed: false,
     lastSyncSec: 0,
@@ -600,6 +607,8 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
   let appSearchTimer = null;
   let logSearchTimer = null;
   let labelAbortController = null;
+  let labelRenderTimer = null;
+  let errorOwner = '';
   let destroyed = false;
 
   function loadShowSystemPref() {
@@ -756,7 +765,8 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     }, 2800);
   }
 
-  function setError(message) {
+  function setError(message, owner = 'general') {
+    errorOwner = message ? owner : '';
     if (!els.errorBanner) return;
     if (!message) {
       els.errorBanner.hidden = true;
@@ -1221,6 +1231,8 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
   }
 
   function switchTab(panelId) {
+    if (!els.tabPanels.some(panel => panel.id === panelId)) return;
+    const changed = state.activeTab !== panelId;
     state.activeTab = panelId;
     for (const btn of els.tabBtns) {
       const selected = btn.getAttribute('aria-controls') === panelId;
@@ -1230,6 +1242,16 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     }
     for (const panel of els.tabPanels) {
       panel.hidden = panel.id !== panelId;
+    }
+    if (panelId === 'panel-apps') {
+      if (state.appsNeedRender) renderApps();
+      if (changed && state.appsData) startLabelEnrichment(state.appsData.apps);
+    } else {
+      stopLabelEnrichment();
+      if (panelId === 'panel-logs') {
+        renderHistoryAndLogs();
+        void loadActivity();
+      }
     }
   }
 
@@ -1382,6 +1404,11 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
   }
 
   function renderApps(force = false) {
+    if (state.activeTab !== 'panel-apps' || doc.visibilityState === 'hidden') {
+      state.appsNeedRender = true;
+      return;
+    }
+    state.appsNeedRender = false;
     const viewStatus = listsViewStatus();
     const mode = viewStatus?.config?.mode || 'whitelist';
     const allowSys = Boolean(viewStatus?.config?.allowSystemApps);
@@ -1566,7 +1593,15 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     renderAppsPagination(limit.length, visible.length);
   }
 
-  function renderHistoryAndLogs(data) {
+  function renderHistoryAndLogs() {
+    if (state.activeTab !== 'panel-logs' || doc.visibilityState === 'hidden') return;
+    const data = state.activity;
+    if (!data) {
+      const message = state.activityError ? `读取失败：${state.activityError}` : '正在读取记录与日志…';
+      els.historyCount.textContent = message;
+      els.logCount.textContent = message;
+      return;
+    }
     const history = data.history || [];
     els.historyCount.textContent = `最近 ${history.length} 条划卡事件`;
     const histSig = JSON.stringify([history, history.map(r => state.appLabels.get(r.pkg) || '')]);
@@ -1631,13 +1666,21 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     renderConsole(data);
     renderPolicy(data);
     renderApps();
-    renderHistoryAndLogs(data);
+    renderHistoryAndLogs();
     renderConfigActions();
     renderListsActions();
   }
 
-  function startLabelEnrichment(appsList) {
+  function stopLabelEnrichment() {
     if (labelAbortController) labelAbortController.abort();
+    labelAbortController = null;
+    clearTimeout(labelRenderTimer);
+    labelRenderTimer = null;
+  }
+
+  function startLabelEnrichment(appsList) {
+    stopLabelEnrichment();
+    if (destroyed || state.activeTab !== 'panel-apps' || doc.visibilityState === 'hidden') return;
     const ctrl = typeof AbortController === 'function' ? new AbortController() : { aborted: false, abort() { this.aborted = true; } };
     labelAbortController = ctrl;
     const signal = ctrl.signal || ctrl;
@@ -1655,10 +1698,45 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
           state.appMeta.set(k, meta);
           if (meta.label) state.appLabels.set(k, meta.label);
         }
-        renderApps();
-        if (state.status) renderHistoryAndLogs(state.status);
+        state.appsNeedRender = true;
+        // Coalesce nearby metadata batches instead of rebuilding 200 cards for
+        // every native call. Hidden pages are refreshed only when shown again.
+        if (labelRenderTimer === null) {
+          labelRenderTimer = setTimeout(() => {
+            labelRenderTimer = null;
+            if (!destroyed && !signal.aborted) renderApps();
+          }, 32);
+        }
       },
     });
+  }
+
+  async function loadActivity({ force = false } = {}) {
+    if (destroyed || !state.status || state.activityLoading) return false;
+    if (!force && state.activity && nowFn() - state.lastActivitySec < 15) return true;
+    state.activityLoading = true;
+    state.activityError = '';
+    const commitSeq = state.activityCommitSeq;
+    renderHistoryAndLogs();
+    try {
+      await yieldToUi();
+      if (destroyed || state.activeTab !== 'panel-logs') return false;
+      const data = await apiCall('activity');
+      if (destroyed || commitSeq !== state.activityCommitSeq) return false;
+      state.activity = data;
+      state.lastActivitySec = nowFn();
+      if (errorOwner === 'activity') setError('');
+      return true;
+    } catch (error) {
+      if (!destroyed && commitSeq === state.activityCommitSeq) {
+        state.activityError = error?.message || '读取记录与日志失败';
+        if (state.activeTab === 'panel-logs') setError(state.activityError, 'activity');
+      }
+      return false;
+    } finally {
+      state.activityLoading = false;
+      if (!destroyed) renderHistoryAndLogs();
+    }
   }
 
   async function loadAppsList({ silent = false, refreshMeta = false } = {}) {
@@ -1666,6 +1744,8 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     state.appsLoading = true;
     updateControlsAvailability();
     try {
+      await yieldToUi();
+      if (destroyed) return false;
       const appsRes = await apiCall('apps');
       if (destroyed) return false;
       state.appsData = appsRes;
@@ -1679,7 +1759,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
       }
       state.lastAppsSig = '';
       renderApps(true);
-      if (state.status) renderHistoryAndLogs(state.status);
+      renderHistoryAndLogs();
       startLabelEnrichment(appsRes.apps);
       return true;
     } catch (err) {
@@ -1706,7 +1786,9 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     updateControlsAvailability();
     let syncOk = false;
     try {
-      const data = await apiCall('status');
+      await yieldToUi();
+      if (destroyed) return false;
+      const data = await apiCall('status-lite');
       if (destroyed) return false;
       const accepted = acceptStatus(data, { replaceDraft, draftVersion, commitSeq, replaceLists, listsDraftVersion, listsCommitSeq });
       state.lastSyncSec = nowFn();
@@ -1737,6 +1819,9 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
       if (!appsOk && throwOnError && !state.appsData) {
         throw new Error('刷新应用列表失败');
       }
+    }
+    if (syncOk && !destroyed && state.activeTab === 'panel-logs') {
+      void loadActivity({ force: !silent });
     }
     return syncOk;
   }
@@ -1998,17 +2083,17 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
   els.logSearch.addEventListener('input', () => {
     clearTimeout(logSearchTimer);
     if (!els.logSearch.value) {
-      if (state.status) renderHistoryAndLogs(state.status);
+      renderHistoryAndLogs();
       return;
     }
     logSearchTimer = setTimeout(() => {
-      if (state.status) renderHistoryAndLogs(state.status);
+      renderHistoryAndLogs();
     }, 120);
   });
-  els.logErrorsOnly.addEventListener('change', () => state.status && renderHistoryAndLogs(state.status));
+  els.logErrorsOnly.addEventListener('change', () => renderHistoryAndLogs());
 
   els.copyLogsBtn.addEventListener('click', async () => {
-    const lines = filterLogs(state.status?.logs || [], els.logSearch.value, els.logErrorsOnly.checked);
+    const lines = filterLogs(state.activity?.logs || [], els.logSearch.value, els.logErrorsOnly.checked);
     if (lines.length === 0) {
       showToast('暂无可复制的日志', 'error');
       return;
@@ -2030,7 +2115,15 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
       clearArmTimer = setTimeout(resetClearArm, 4000);
       return;
     }
-    await runAction(() => apiCall('clear-logs'), '已清空日志与记录');
+    await runAction(async () => {
+      const result = await apiCall('clear-logs');
+      // A confirmed clear invalidates any older in-flight activity snapshot.
+      state.activityCommitSeq += 1;
+      state.activity = { ok: true, history: [], logs: [] };
+      state.lastActivitySec = 0;
+      renderHistoryAndLogs();
+      return result;
+    }, '已清空日志与记录');
     resetClearArm();
   });
 
@@ -2080,8 +2173,15 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
     if (destroyed) return;
     if (doc.visibilityState === 'hidden') {
       stopPolling();
+      stopLabelEnrichment();
     } else {
       startPolling();
+      if (state.activeTab === 'panel-apps') {
+        if (state.appsNeedRender) renderApps();
+        if (state.appsData) startLabelEnrichment(state.appsData.apps);
+      } else if (state.activeTab === 'panel-logs') {
+        renderHistoryAndLogs();
+      }
       syncStatus({ silent: true });
     }
   };
@@ -2141,7 +2241,7 @@ export function mountApp(doc, apiCall = defaultCall, options = {}) {
       clearTimeout(toastTimer);
       clearTimeout(appSearchTimer);
       clearTimeout(logSearchTimer);
-      if (labelAbortController) labelAbortController.abort();
+      stopLabelEnrichment();
       if (typeof doc.removeEventListener === 'function') {
         doc.removeEventListener('visibilitychange', onVisibilityChange);
         doc.removeEventListener('click', onDocClickForMenu);

@@ -7,12 +7,15 @@ import {
   validateConfigSnapshot,
   validateListsSnapshot,
   createApiClient,
+  createBridgeExecutor,
   enrichAppLabels,
   enrichAppMeta,
   getAppIconUrl,
   isCoreProtectedPackage,
   isValidPackageName,
   validateApps,
+  validateActivity,
+  validateStatusLite,
   validateStatus,
 } from '../module/webroot/api.mjs';
 import {
@@ -82,6 +85,15 @@ function makeValidStatus(overrides = {}) {
   };
   data.configRevision = overrides.configRevision ?? getConfigRevision(data.config);
   return data;
+}
+
+function statusLiteSnapshot(status) {
+  const { history, logs, ...data } = structuredClone(status);
+  return data;
+}
+
+function activitySnapshot(status) {
+  return structuredClone({ ok: true, history: status.history, logs: status.logs });
 }
 
 function saveMockConfig(status, config) {
@@ -355,6 +367,113 @@ test('enrichAppLabels and enrichAppMeta chunk asynchronously, skip cached items,
   } finally {
     if (prevKsu === undefined) delete globalThis.ksu;
     else globalThis.ksu = prevKsu;
+  }
+});
+
+test('lightweight status and lazy activity keep strict response schemas and command boundaries', async () => {
+  const status = makeValidStatus();
+  const lite = statusLiteSnapshot(status);
+  const activity = activitySnapshot(status);
+  assert.equal(validateStatusLite(lite), lite);
+  assert.equal(validateActivity(activity), activity);
+  assert.throws(() => validateStatus(lite));
+  assert.throws(() => validateStatusLite({ ...lite, configRevision: 'invalid' }));
+  assert.throws(() => validateActivity({ ...activity, history: [null] }));
+  assert.throws(() => validateActivity({ ...activity, logs: [false] }));
+  assert.match(buildCommand('status-lite'), /control\.sh status-lite$/);
+  assert.match(buildCommand('activity'), /control\.sh activity$/);
+  for (const command of ['status-lite', 'activity']) assert.throws(() => buildCommand(command, ['extra']));
+  const api = createApiClient(async shell => ({ errno: 0, stdout: JSON.stringify(shell.endsWith('activity') ? activity : lite) }), () => true);
+  assert.deepEqual(await api('status-lite'), lite);
+  assert.deepEqual(await api('activity'), activity);
+});
+
+test('native spawn receives callbacks before launch, falls back only when absent, and waits for actual exit', async () => {
+  const previousKsu = globalThis.ksu;
+  const previousWindow = globalThis.window;
+  globalThis.window = {};
+  const status = statusLiteSnapshot(makeValidStatus());
+  let fallbackCalls = 0;
+  const executor = createBridgeExecutor(async () => { fallbackCalls += 1; return { errno: 0, stdout: JSON.stringify(status) }; });
+  let active = 0;
+  let maxActive = 0;
+  const launched = [];
+  let pendingChild;
+  try {
+    globalThis.ksu = {};
+    assert.deepEqual(await createApiClient(executor, () => true)('status-lite'), status);
+    assert.equal(fallbackCalls, 1);
+    globalThis.ksu = {
+      spawn(command, args, options, name) {
+        assert.equal(args, '[]'); assert.equal(options, '{}');
+        const callback = window[name];
+        assert.equal(typeof callback?.stdout?.emit, 'function');
+        active += 1; maxActive = Math.max(maxActive, active); launched.push(command);
+        if (command.endsWith('clear-logs')) { pendingChild = callback; return; }
+        for (const line of JSON.stringify(status, null, 2).split('\n')) callback.stdout.emit('data', line);
+        active -= 1;
+        callback.emit('exit', 0);
+        assert.equal(window[name], undefined);
+      },
+    };
+    const client = createApiClient(executor, () => true, { timeoutMs: 30 });
+    const write = client('clear-logs');
+    const queued = client('status-lite');
+    const settled = Promise.allSettled([write, queued]);
+    await waitForUi(() => Boolean(pendingChild));
+    pendingChild.emit('error', new Error('Native error is not proof of termination'));
+    const results = await settled;
+    assert.deepEqual(results.map(r => r.reason?.code), ['COMMAND_TIMEOUT', 'QUEUE_TIMEOUT']);
+    assert.equal(launched.length, 1);
+    assert.equal(active, 1);
+    active -= 1;
+    pendingChild.stdout.emit('data', '{"ok":true}');
+    pendingChild.emit('exit', 0);
+    assert.deepEqual(await client('status-lite'), status);
+    assert.equal(maxActive, 1);
+
+    globalThis.ksu.spawn = (command, args, options, name) => {
+      const callback = window[name];
+      callback.stdout.emit('data', '{"ok":false,"message":"denied"}');
+      callback.emit('exit', 1);
+      assert.equal(window[name], callback, 'BakaSU can notify error after exit');
+      window[name].emit('error', new Error('after exit'));
+      assert.equal(window[name], undefined);
+    };
+    await assert.rejects(() => client('status-lite'), /denied/);
+    globalThis.ksu.spawn = () => { throw new Error('native launch failed'); };
+    await assert.rejects(() => client('clear-logs'), /native launch failed/);
+    assert.equal(fallbackCalls, 1, 'A possibly launched mutation must never be retried via exec');
+    assert.equal(Object.keys(window).length, 0);
+  } finally {
+    if (previousKsu === undefined) delete globalThis.ksu; else globalThis.ksu = previousKsu;
+    if (previousWindow === undefined) delete globalThis.window; else globalThis.window = previousWindow;
+  }
+});
+
+test('metadata yields before its first synchronous bridge call and before failure recovery, and abort stops retries', async () => {
+  const previousKsu = globalThis.ksu;
+  const gates = [];
+  const queried = [];
+  const controller = new AbortController();
+  globalThis.ksu = { getPackagesInfo(raw) { queried.push(JSON.parse(raw)); throw new Error('Unsupported PM bridge'); } };
+  try {
+    const result = enrichAppMeta(['com.test.one', 'com.test.two', 'com.test.three'], {
+      signal: controller.signal,
+      yieldFn() { const gate = deferred(); gates.push(gate); return gate.promise; },
+    });
+    assert.equal(queried.length, 0, 'Initial data must be drawable before PM starts');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    gates[0].resolve();
+    await waitForUi(() => gates.length === 2);
+    assert.equal(queried.length, 1, 'Recursive failure recovery must also give input a turn');
+    controller.abort();
+    gates[1].resolve();
+    assert.equal((await result).size, 0);
+    assert.equal(queried.length, 1);
+  } finally {
+    for (const gate of gates) gate.resolve();
+    if (previousKsu === undefined) delete globalThis.ksu; else globalThis.ksu = previousKsu;
   }
 });
 
@@ -754,7 +873,8 @@ test('mountApp end-to-end renders status/apps and handles pause, list staging, a
 
   const api = async (cmd, ...args) => {
     calls.push([cmd, ...args]);
-    if (cmd === 'status') return structuredClone(statusData);
+    if (cmd === 'status-lite') return statusLiteSnapshot(statusData);
+    if (cmd === 'activity') return activitySnapshot(statusData);
     if (cmd === 'apps') return structuredClone(appsData);
     if (cmd === 'set-paused') {
       statusData.daemon.paused = args[0] === 'true';
@@ -834,6 +954,7 @@ test('mountApp end-to-end renders status/apps and handles pause, list staging, a
   doc.getElementById('tab-logs').click();
   assert.equal(doc.getElementById('panel-logs').hidden, false);
   assert.equal(doc.getElementById('panel-apps').hidden, true);
+  await waitForUi(() => /^最近 2 条日志/.test(doc.getElementById('log-count').textContent));
   assert.match(doc.getElementById('history-list').textContent, /com\.example\.game/);
   assert.match(doc.getElementById('log-count').textContent, /^最近 2 条日志/);
 
@@ -937,7 +1058,8 @@ test('MODE=whitelist + ALLOW_SYSTEM_APPS=true auto-reveals system apps, routes b
     let failApps = false;
     const api = async (cmd, ...args) => {
       calls.push([cmd, ...args]);
-      if (cmd === 'status') return structuredClone(statusData);
+      if (cmd === 'status-lite') return statusLiteSnapshot(statusData);
+      if (cmd === 'activity') return activitySnapshot(statusData);
       if (cmd === 'apps') {
         if (failApps) throw new Error('apps timeout');
         return structuredClone(appsData);
@@ -1070,7 +1192,7 @@ test('disabled/stopped daemon guards, visibilitychange resync, and matchMedia th
     });
 
     const api = async cmd => {
-      if (cmd === 'status') {
+      if (cmd === 'status-lite') {
         statusCalls += 1;
         return structuredClone(statusData);
       }
@@ -1118,6 +1240,218 @@ async function waitForUi(predicate, message) {
   }
 }
 
+test('slow root queries expose status first, preserve both drafts, and deduplicate cached activity across rapid tabs', async t => {
+  const doc = createFakeDoc();
+  const status = makeValidStatus();
+  const apps = makeValidApps();
+  const appsGate = deferred(); const appsEntered = deferred();
+  const activityGate = deferred(); const activityEntered = deferred();
+  const requested = [];
+  const launched = [];
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  let active = 0; let maxActive = 0;
+  let appsRenders = 0; let historyRenders = 0;
+  const appList = doc.getElementById('apps-list');
+  const historyList = doc.getElementById('history-list');
+  const replaceApps = appList.replaceChildren.bind(appList);
+  const replaceHistory = historyList.replaceChildren.bind(historyList);
+  appList.replaceChildren = (...args) => { appsRenders += 1; replaceApps(...args); };
+  historyList.replaceChildren = (...args) => { historyRenders += 1; replaceHistory(...args); };
+  const client = createApiClient(async shell => {
+    active += 1; maxActive = Math.max(maxActive, active);
+    const command = shell.split(' ').at(-1);
+    launched.push(command);
+    // Model a synchronous JavascriptInterface cost separately from a delayed
+    // native completion. A resolved Promise alone would hide this UI hazard.
+    Atomics.wait(sleeper, 0, 0, 30);
+    try {
+      if (command === 'status-lite') return { errno: 0, stdout: JSON.stringify(statusLiteSnapshot(status)) };
+      if (command === 'apps') { appsEntered.resolve(); await appsGate.promise; return { errno: 0, stdout: JSON.stringify(apps) }; }
+      if (command === 'activity') { activityEntered.resolve(); await activityGate.promise; return { errno: 0, stdout: JSON.stringify(activitySnapshot(status)) }; }
+      assert.fail('Unexpected command: ' + command);
+    } finally { active -= 1; }
+  }, () => true);
+  const started = performance.now();
+  const ui = mountApp(doc, (command, ...args) => { requested.push(command); return client(command, ...args); }, { autoPollMs: 0, nowSec: () => 1000 });
+  try {
+    await waitForUi(() => doc.getElementById('connection-pill').dataset.state === 'ok');
+    const firstStatusMs = performance.now() - started;
+    assert.equal(doc.getElementById('delay-input').disabled, false);
+    assert.ok(!requested.includes('activity'));
+    assert.ok(!requested.includes('status'));
+    stageManual(doc, 'blacklist', 'com.test.pending');
+    setDraftInput(doc, 'delay-input', '1300');
+    await appsEntered.promise;
+    const tabStart = performance.now();
+    doc.getElementById('tab-logs').click();
+    const tabMs = performance.now() - tabStart;
+    assert.equal(doc.getElementById('panel-logs').hidden, false);
+    assert.match(doc.getElementById('log-count').textContent, /正在读取/);
+    await waitForUi(() => requested.includes('activity'));
+    for (let i = 0; i < 12; i += 1) {
+      doc.getElementById('tab-policy').click();
+      doc.getElementById('tab-logs').click();
+    }
+    assert.equal(requested.filter(command => command === 'activity').length, 1);
+    assert.deepEqual(launched, ['status-lite', 'apps']);
+    doc.getElementById('tab-policy').click();
+    const hiddenRenders = appsRenders;
+    appsGate.resolve();
+    await activityEntered.promise;
+    assert.equal(appsRenders, hiddenRenders, 'An app snapshot must not rebuild a hidden page');
+    activityGate.resolve();
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(historyRenders, 0, 'An activity response must not rebuild a hidden page');
+    doc.getElementById('tab-logs').click();
+    assert.match(historyList.textContent, /com\.example\.game/);
+    assert.match(doc.getElementById('log-count').textContent, /^最近 2 条日志/);
+    doc.getElementById('tab-policy').click();
+    doc.getElementById('tab-logs').click();
+    assert.equal(requested.filter(command => command === 'activity').length, 1);
+    doc.getElementById('tab-apps').click();
+    assert.match(doc.getElementById('lists-pending').textContent, /com.test.pending/);
+    assert.equal(doc.getElementById('delay-input').value, '1300');
+    assert.equal(maxActive, 1);
+    t.diagnostic(`Mock synchronous root entry cost 30 ms/query; status visible ${firstStatusMs.toFixed(1)} ms before apps completion; cached tab mutation ${tabMs.toFixed(1)} ms; 12 repeated tab cycles queued one activity read.`);
+  } finally { appsGate.resolve(); activityGate.resolve(); ui.destroy(); }
+});
+
+test('synchronous PM work is batched after initial data, pauses off-page, and resumes without hidden repaints', async t => {
+  const previousKsu = globalThis.ksu;
+  const doc = createFakeDoc();
+  const status = makeValidStatus({ whitelist: [] });
+  const apps = { ok: true, apps: Array.from({ length: 72 }, (_, i) => ({
+    pkg: `com.test.p${i}`, thirdParty: true, whitelisted: false, blacklisted: false,
+  })) };
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  const batches = []; const durations = [];
+  let paints = 0; let initialCardsBeforeBridge = 0; let switched = false; let tabMs = 0;
+  const appList = doc.getElementById('apps-list');
+  const replace = appList.replaceChildren.bind(appList);
+  appList.replaceChildren = (...args) => { paints += 1; replace(...args); };
+  globalThis.ksu = {
+    getPackagesInfo(raw) {
+      const packages = JSON.parse(raw);
+      batches.push(packages);
+      if (batches.length === 1) {
+        initialCardsBeforeBridge = appList.querySelectorAll('.app-card').length;
+        assert.equal(doc.getElementById('refresh').disabled, false, 'Metadata must not delay initial read completion');
+        setTimeout(() => {
+          const start = performance.now(); doc.getElementById('tab-policy').click(); tabMs = performance.now() - start; switched = true;
+        }, 0);
+      }
+      const start = performance.now();
+      Atomics.wait(sleeper, 0, 0, packages.length);
+      durations.push(performance.now() - start);
+      return JSON.stringify(packages.map(packageName => ({ packageName, appLabel: `Label ${packageName}`, uid: 10000 })));
+    },
+  };
+  const ui = mountApp(doc, async command => {
+    await new Promise(resolve => setTimeout(resolve, 20));
+    if (command === 'status-lite') return statusLiteSnapshot(status);
+    if (command === 'apps') return apps;
+    assert.fail(command);
+  }, { autoPollMs: 0 });
+  try {
+    await waitForUi(() => switched);
+    assert.equal(initialCardsBeforeBridge, 72);
+    assert.equal(batches.length, 1);
+    const hiddenPaints = paints;
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(batches.length, 1, 'Leaving apps must stop native metadata work before the next batch');
+    assert.equal(paints, hiddenPaints);
+    doc.getElementById('tab-apps').click();
+    await waitForUi(() => appList.textContent.includes('Label com.test.p71'));
+    assert.equal(batches.flat().length, 72, 'Returning resumes only packages not already cached');
+    assert.ok(batches.every(batch => batch.length <= 12));
+    t.diagnostic(`Synchronous PM mock 1 ms/package: ${batches.length} batches; longest native call ${Math.max(...durations).toFixed(1)} ms; tab handler ${tabMs.toFixed(1)} ms; no native calls or app paints during 40 ms on policy.`);
+  } finally {
+    ui.destroy();
+    if (previousKsu === undefined) delete globalThis.ksu; else globalThis.ksu = previousKsu;
+  }
+});
+
+test('a late activity snapshot cannot restore entries after a confirmed clear', async () => {
+  const doc = createFakeDoc();
+  const status = makeValidStatus();
+  const gate = deferred();
+  let reading = false;
+  const oldActivity = activitySnapshot(status);
+  const ui = mountApp(doc, async command => {
+    if (command === 'status-lite') return statusLiteSnapshot(status);
+    if (command === 'apps') return makeValidApps();
+    if (command === 'activity') { reading = true; return gate.promise; }
+    if (command === 'clear-logs') { status.history = []; status.logs = []; return { ok: true }; }
+    assert.fail(command);
+  }, { autoPollMs: 0 });
+  try {
+    await waitForUi(() => !doc.getElementById('refresh').disabled);
+    doc.getElementById('tab-logs').click();
+    await waitForUi(() => reading);
+    doc.getElementById('clear-logs').click();
+    doc.getElementById('clear-logs').click();
+    await waitForUi(() => /最近 0 条日志/.test(doc.getElementById('log-count').textContent));
+    gate.resolve(oldActivity);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.doesNotMatch(doc.getElementById('history-list').textContent, /com\.example\.game/);
+    assert.match(doc.getElementById('log-count').textContent, /^最近 0 条日志/);
+  } finally { gate.resolve(oldActivity); ui.destroy(); }
+});
+
+test('activity retry clears only its own error and preserves filters, drafts, and newer status failures', async () => {
+  const doc = createFakeDoc();
+  const status = makeValidStatus();
+  const gate = deferred();
+  let activityCalls = 0; let clock = 1000; let failStatus = false;
+  const ui = mountApp(doc, async command => {
+    if (command === 'status-lite') {
+      if (failStatus) throw new Error('newer status read failed');
+      return statusLiteSnapshot(status);
+    }
+    if (command === 'apps') return makeValidApps();
+    if (command === 'activity') {
+      activityCalls += 1;
+      if (activityCalls === 1 || activityCalls === 3) throw new Error('activity read failed');
+      if (activityCalls === 4) return gate.promise;
+      return activitySnapshot(status);
+    }
+    assert.fail(command);
+  }, { autoPollMs: 0, nowSec: () => clock });
+  try {
+    await waitForUi(() => !doc.getElementById('refresh').disabled);
+    setDraftInput(doc, 'delay-input', '1300');
+    stageManual(doc, 'blacklist', 'com.test.pending');
+    doc.getElementById('log-search').value = 'warning';
+    doc.getElementById('log-errors-only').checked = true;
+    doc.getElementById('tab-logs').click();
+    await waitForUi(() => /activity read failed/.test(doc.getElementById('error-banner').textContent));
+    doc.getElementById('tab-policy').click();
+    doc.getElementById('tab-logs').click();
+    await waitForUi(() => /最近 2 条日志/.test(doc.getElementById('log-count').textContent));
+    assert.equal(doc.getElementById('error-banner').hidden, true);
+    assert.equal(doc.getElementById('log-search').value, 'warning');
+    assert.equal(doc.getElementById('log-errors-only').checked, true);
+    assert.equal(doc.getElementById('delay-input').value, '1300');
+    assert.match(doc.getElementById('lists-pending').textContent, /com.test.pending/);
+
+    clock += 20;
+    doc.getElementById('tab-policy').click();
+    doc.getElementById('tab-logs').click();
+    await waitForUi(() => /activity read failed/.test(doc.getElementById('error-banner').textContent));
+    doc.getElementById('tab-policy').click();
+    doc.getElementById('tab-logs').click();
+    await waitForUi(() => activityCalls === 4);
+    failStatus = true;
+    await ui.syncStatus({ silent: true });
+    status.logs.push('[INFO] Another event');
+    gate.resolve(activitySnapshot(status));
+    await waitForUi(() => /最近 3 条日志/.test(doc.getElementById('log-count').textContent));
+    assert.equal(doc.getElementById('error-banner').hidden, false);
+    assert.match(doc.getElementById('error-banner').textContent, /newer status read failed/);
+    assert.equal(doc.getElementById('delay-input').value, '1300');
+  } finally { gate.resolve(activitySnapshot(status)); ui.destroy(); }
+});
+
 test('explicit refresh updates package metadata while ordinary list edits reuse and prune the cache', async () => {
   const previousKsu = globalThis.ksu;
   const doc = createFakeDoc();
@@ -1135,7 +1469,7 @@ test('explicit refresh updates package metadata while ordinary list edits reuse 
     },
   };
   const api = async (command, ...args) => {
-    if (command === 'status') return structuredClone(status);
+    if (command === 'status-lite') return structuredClone(status);
     if (command === 'apps') return structuredClone(apps);
     assert.fail('Local list staging must not call the root bridge: ' + command);
     return { ok: true };
@@ -1240,7 +1574,8 @@ async function mountDraftFixture(options = {}) {
   };
   const api = async (command, ...args) => {
     fixture.calls.push([command, ...args]);
-    if (command === 'status') return fixture.onStatus ? fixture.onStatus() : structuredClone(fixture.status);
+    if (command === 'status-lite') return fixture.onStatus ? fixture.onStatus() : statusLiteSnapshot(fixture.status);
+    if (command === 'activity') return activitySnapshot(fixture.status);
     if (command === 'apps') return fixture.onApps ? fixture.onApps() : structuredClone(fixture.apps);
     if (command === 'apply-config') {
       return fixture.onApply ? fixture.onApply(...args) : saveMockConfig(fixture.status, args[1]);
@@ -1257,7 +1592,7 @@ async function mountDraftFixture(options = {}) {
 }
 
 function mutations(calls) {
-  return calls.filter(([command]) => command !== 'status' && command !== 'apps');
+  return calls.filter(([command]) => !['status-lite', 'activity', 'apps'].includes(command));
 }
 
 test('six policy config drafts edit immediately with zero writes and apply once while saved list routing stays unchanged', async () => {
@@ -1336,8 +1671,8 @@ test('background polling and visibility reads preserve dirty values and their or
     const baseline = status.configRevision;
     setDraftInput(doc, 'delay-input', '1400');
     saveMockConfig(status, { ...status.config, delayMs: 900 });
-    const reads = calls.filter(([command]) => command === 'status').length;
-    await waitForUi(() => calls.filter(([command]) => command === 'status').length > reads);
+    const reads = calls.filter(([command]) => command === 'status-lite').length;
+    await waitForUi(() => calls.filter(([command]) => command === 'status-lite').length > reads);
     doc.visibilityState = 'hidden'; doc.dispatchDocEvent('visibilitychange');
     doc.visibilityState = 'visible'; doc.dispatchDocEvent('visibilitychange');
     await waitForUi(() => !doc.getElementById('refresh').disabled);
@@ -1481,7 +1816,7 @@ test('a real bridge timeout retains the draft and a same-target retry stays FIFO
     active += 1; maxConcurrent = Math.max(maxConcurrent, active);
     try {
       const [command, ...args] = shell.split(' ').slice(2);
-      if (command === 'status') return { errno: 0, stdout: JSON.stringify(status) };
+      if (command === 'status-lite') return { errno: 0, stdout: JSON.stringify(status) };
       if (command === 'apps') return { errno: 0, stdout: JSON.stringify(apps) };
       assert.equal(command, 'apply-config');
       writes.push(args);
@@ -1627,6 +1962,7 @@ test('list edits are local and both page drafts survive header refresh and indep
     doc.getElementById('tab-logs').click();
     doc.getElementById('refresh').click();
     await waitForUi(() => !doc.getElementById('refresh').disabled);
+    doc.getElementById('tab-apps').click();
     assert.equal(appSwitch(doc).getAttribute('aria-checked'), 'true');
     assert.equal(doc.getElementById('delay-input').value, '1400');
     assert.match(doc.getElementById('lists-draft-state').textContent, /2 项未应用/);
@@ -1822,7 +2158,7 @@ test('list batch and pause retries remain FIFO and idempotent after late success
     try {
       const tokens = shell.match(/'[^']*'|\S+/g).map(token => token.startsWith("'") ? token.slice(1, -1) : token);
       const [command, ...args] = tokens.slice(2);
-      if (command === 'status') return { errno: 0, stdout: JSON.stringify(status) };
+      if (command === 'status-lite') return { errno: 0, stdout: JSON.stringify(status) };
       if (command === 'apps') return { errno: 0, stdout: JSON.stringify(apps) };
       writes.push([command, ...args]);
       let response;
