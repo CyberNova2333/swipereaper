@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{Mutex, RwLock};
 use std::time::UNIX_EPOCH;
@@ -67,13 +68,18 @@ impl Default for Config {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct FileStamp {
     exists: bool,
+    file_type: Option<fs::FileType>,
+    inode: u64,
     len: u64,
     mtime_nanos: u128,
+    ctime: (i64, i64),
 }
 
 impl FileStamp {
     fn of(path: &Path) -> Self {
-        match fs::metadata(path) {
+        // A replacement can preserve size and mtime. Do not follow links or
+        // let that fast path hide a changed file type or filesystem identity.
+        match fs::symlink_metadata(path) {
             Ok(meta) => {
                 let mtime_nanos = meta
                     .modified()
@@ -83,8 +89,11 @@ impl FileStamp {
                     .unwrap_or(0);
                 Self {
                     exists: true,
+                    file_type: Some(meta.file_type()),
+                    inode: meta.ino(),
                     len: meta.len(),
                     mtime_nanos,
+                    ctime: (meta.ctime(), meta.ctime_nsec()),
                 }
             }
             Err(_) => Self::default(),
@@ -139,15 +148,19 @@ fn lock_lists_snapshot(dir: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
-fn read_journal_list(path: &Path) -> io::Result<HashSet<String>> {
+fn read_policy_text(path: &Path) -> io::Result<String> {
     if !fs::symlink_metadata(path)?.file_type().is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid list journal"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid policy file"));
     }
     let source = fs::read_to_string(path)?;
     if source.contains('\0') {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "damaged list journal"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "damaged policy file"));
     }
-    Ok(parse_package_list_str(&source))
+    Ok(source)
+}
+
+fn read_policy_list(path: &Path) -> io::Result<HashSet<String>> {
+    Ok(parse_package_list_str(&read_policy_text(path)?))
 }
 
 pub struct ConfigStore {
@@ -180,7 +193,7 @@ impl ConfigStore {
         let _upd = self.update_lock.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self.reload_locked(dir, false, None);
         if self.inner.read().unwrap_or_else(|e| e.into_inner()).policy_unavailable {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "list policy unavailable"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "configuration/list policy unavailable"));
         }
         let cur_paused = dir.join("paused").exists();
         let next_paused = !cur_paused;
@@ -214,7 +227,7 @@ impl ConfigStore {
         drop(guard);
         if changed {
             if let Some(log) = logger {
-                log.warn("List transaction unavailable; keeping prior policy and pausing enforcement");
+                log.warn("Configuration/list policy unavailable; keeping prior policy and pausing enforcement");
             }
         }
         changed
@@ -257,33 +270,49 @@ impl ConfigStore {
             return false;
         }
 
-        let (new_config, next_conf_stamp) = match fs::read_to_string(&conf_path) {
+        let (new_config, next_conf_stamp) = match read_policy_text(&conf_path) {
             Ok(s) if !s.is_empty() => (parse_config_str(&s), conf_stamp),
             Ok(_) => {
                 // Keep prior config across transient 0-byte truncation (e.g. non-atomic editor).
                 (prev.config.clone(), prev.conf_stamp.clone())
             }
-            Err(_) => (prev.config.clone(), prev.conf_stamp.clone()),
+            // Compatibility: missing/empty config keeps the last good config,
+            // or defaults on first load. Explicit damage blocks the whole policy.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                (prev.config.clone(), prev.conf_stamp.clone())
+            }
+            Err(_) => return self.block_unavailable_policy(logger),
         };
 
         let (new_whitelist, next_white_stamp, new_blacklist, next_black_stamp) = if pending {
             // A crashed writer may have replaced either live file. The journal
             // remains the sole committed pair until recovery or atomic commit.
-            let Ok(white) = read_journal_list(&white_path) else {
+            let Ok(white) = read_policy_list(&white_path) else {
                 return self.block_unavailable_policy(logger);
             };
-            let Ok(black) = read_journal_list(&black_path) else {
+            let Ok(black) = read_policy_list(&black_path) else {
                 return self.block_unavailable_policy(logger);
             };
             (white, white_stamp, black, black_stamp)
         } else {
-            let (white, ws) = match fs::read_to_string(&white_path) {
-                Ok(s) => (parse_package_list_str(&s), white_stamp),
-                Err(_) => (prev.whitelist.clone(), prev.white_stamp.clone()),
+            // Publish only after both files have been decoded and validated.
+            // A damaged live file must not combine the other file's new policy
+            // with stale state, or turn an unreadable first-load list into empty.
+            // Compatibility: only NotFound retains that list's last good value
+            // (empty on first load); an explicit empty file still clears it.
+            let (white, ws) = match read_policy_list(&white_path) {
+                Ok(list) => (list, white_stamp),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    (prev.whitelist.clone(), prev.white_stamp.clone())
+                }
+                Err(_) => return self.block_unavailable_policy(logger),
             };
-            let (black, bs) = match fs::read_to_string(&black_path) {
-                Ok(s) => (parse_package_list_str(&s), black_stamp),
-                Err(_) => (prev.blacklist.clone(), prev.black_stamp.clone()),
+            let (black, bs) = match read_policy_list(&black_path) {
+                Ok(list) => (list, black_stamp),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    (prev.blacklist.clone(), prev.black_stamp.clone())
+                }
+                Err(_) => return self.block_unavailable_policy(logger),
             };
             (white, ws, black, bs)
         };
@@ -499,20 +528,209 @@ com.eg.valid_pkg2
         let dir = std::env::temp_dir().join(format!("sr_cfg_missing_{}", crate::sys::current_pid()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        let store = ConfigStore::load_from_dir(&dir);
+        let initial = store.snapshot();
+        assert_eq!(initial.config, Config::default());
+        assert!(initial.whitelist.is_empty() && initial.blacklist.is_empty());
+        assert!(!initial.paused, "first-load NotFound keeps the existing empty-list compatibility rule");
         fs::write(dir.join("config.conf"), "MODE=blacklist\n").unwrap();
         fs::write(dir.join("whitelist.txt"), "com.example.keep\n").unwrap();
         fs::write(dir.join("blacklist.txt"), "com.example.target\n").unwrap();
-        let store = ConfigStore::load_from_dir(&dir);
+        assert!(store.reload_if_changed(&dir, false));
         for name in ["config.conf", "whitelist.txt", "blacklist.txt"] { fs::remove_file(dir.join(name)).unwrap(); }
         store.reload_if_changed(&dir, true);
         let snap = store.snapshot();
         assert_eq!(snap.config.mode, WorkMode::Blacklist);
         assert!(snap.whitelist.contains("com.example.keep"));
         assert!(snap.blacklist.contains("com.example.target"));
+        assert!(!snap.paused, "temporarily missing files preserve prior state without pausing");
         fs::write(dir.join("whitelist.txt"), "").unwrap();
         store.reload_if_changed(&dir, true);
         assert!(store.snapshot().whitelist.is_empty(), "an explicit empty list still clears the policy");
+        assert!(store.snapshot().blacklist.contains("com.example.target"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn damage_policy_file(path: &Path, problem: &str) {
+        match problem {
+            "nul" => fs::write(path, b"com.example.target\0\n").unwrap(),
+            "utf8" => fs::write(path, [0xff]).unwrap(),
+            "directory" => {
+                fs::remove_file(path).unwrap();
+                fs::create_dir(path).unwrap();
+            }
+            "symlink" => {
+                fs::remove_file(path).unwrap();
+                std::os::unix::fs::symlink("missing-list-source", path).unwrap();
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn damaged_live_list_preserves_whole_pair_and_independent_user_pause() {
+        for bad_name in ["whitelist.txt", "blacklist.txt"] {
+            for problem in ["nul", "utf8", "directory", "symlink"] {
+                for user_paused in [false, true] {
+                    let dir = std::env::temp_dir().join(format!(
+                        "sr_cfg_live_damage_{}_{}_{}_{}", crate::sys::current_pid(), bad_name, problem, user_paused
+                    ));
+                    let _ = fs::remove_dir_all(&dir);
+                    fs::create_dir_all(&dir).unwrap();
+                    fs::write(dir.join("config.conf"), "MODE=whitelist\n").unwrap();
+                    fs::write(dir.join("whitelist.txt"), "com.example.oldwhite\n").unwrap();
+                    fs::write(dir.join("blacklist.txt"), "com.example.oldblack\n").unwrap();
+                    if user_paused { fs::write(dir.join("paused"), "1\n").unwrap(); }
+                    let store = ConfigStore::load_from_dir(&dir);
+                    // The healthy member changes at the same reload as a read
+                    // failure in its partner. Neither new member may publish.
+                    fs::write(dir.join("whitelist.txt"), "com.example.newwhite\n").unwrap();
+                    fs::write(dir.join("blacklist.txt"), "com.example.newblack\n").unwrap();
+                    let bad_path = dir.join(bad_name);
+                    damage_policy_file(&bad_path, problem);
+                    assert!(store.reload_if_changed(&dir, true));
+                    let blocked = store.snapshot();
+                    assert!(blocked.paused && blocked.policy_unavailable);
+                    assert_eq!(blocked.whitelist, HashSet::from(["com.example.oldwhite".to_string()]));
+                    assert_eq!(blocked.blacklist, HashSet::from(["com.example.oldblack".to_string()]));
+                    assert_eq!(dir.join("paused").exists(), user_paused);
+                    let mut toggled = false;
+                    assert!(store.toggle_pause_with_disk(&dir, |_, _| { toggled = true; Ok(()) }).is_err());
+                    assert!(!toggled, "an unavailable policy cannot be resumed by a pause toggle");
+
+                    if problem == "directory" { fs::remove_dir(&bad_path).unwrap(); }
+                    else { fs::remove_file(&bad_path).unwrap(); }
+                    let repaired = if bad_name == "whitelist.txt" { "com.example.newwhite\n" }
+                        else { "com.example.newblack\n" };
+                    fs::write(&bad_path, repaired).unwrap();
+                    assert!(store.reload_if_changed(&dir, false));
+                    let recovered = store.snapshot();
+                    assert!(!recovered.policy_unavailable);
+                    assert_eq!(recovered.paused, user_paused);
+                    assert_eq!(recovered.whitelist, HashSet::from(["com.example.newwhite".to_string()]));
+                    assert_eq!(recovered.blacklist, HashSet::from(["com.example.newblack".to_string()]));
+                    assert_eq!(dir.join("paused").exists(), user_paused);
+                    let _ = fs::remove_dir_all(&dir);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_live_list_on_first_load_blocks_empty_default_policy() {
+        for bad_name in ["whitelist.txt", "blacklist.txt"] {
+            for problem in ["nul", "utf8", "directory", "symlink"] {
+                let dir = std::env::temp_dir().join(format!(
+                    "sr_cfg_live_initial_{}_{}_{}", crate::sys::current_pid(), bad_name, problem
+                ));
+                let _ = fs::remove_dir_all(&dir);
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("config.conf"), "MODE=whitelist\n").unwrap();
+                fs::write(dir.join("whitelist.txt"), "com.example.keep\n").unwrap();
+                fs::write(dir.join("blacklist.txt"), "com.example.target\n").unwrap();
+                damage_policy_file(&dir.join(bad_name), problem);
+                let store = ConfigStore::load_from_dir(&dir);
+                let blocked = store.snapshot();
+                assert!(blocked.paused && blocked.policy_unavailable, "{bad_name}/{problem}");
+                assert!(blocked.whitelist.is_empty() && blocked.blacklist.is_empty());
+                assert!(!dir.join("paused").exists());
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn existing_target_symlink_is_detected_without_forced_reload() {
+        let dir = std::env::temp_dir().join(format!("sr_cfg_live_symlink_stamp_{}", crate::sys::current_pid()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.conf"), "MODE=whitelist\n").unwrap();
+        fs::write(dir.join("whitelist.txt"), "com.example.keep\n").unwrap();
+        fs::write(dir.join("blacklist.txt"), "com.example.target\n").unwrap();
+        let store = ConfigStore::load_from_dir(&dir);
+        assert!(!store.reload_if_changed(&dir, false));
+
+        // The target is the original inode with exactly its original contents
+        // and mtime. A followed-metadata stamp would miss this type change.
+        fs::rename(dir.join("whitelist.txt"), dir.join("original-white.txt")).unwrap();
+        std::os::unix::fs::symlink("original-white.txt", dir.join("whitelist.txt")).unwrap();
+        assert!(store.reload_if_changed(&dir, false));
+        let blocked = store.snapshot();
+        assert!(blocked.paused && blocked.policy_unavailable);
+        assert_eq!(blocked.whitelist, HashSet::from(["com.example.keep".to_string()]));
+        assert_eq!(blocked.blacklist, HashSet::from(["com.example.target".to_string()]));
+        assert!(!dir.join("paused").exists());
+
+        fs::remove_file(dir.join("whitelist.txt")).unwrap();
+        fs::rename(dir.join("original-white.txt"), dir.join("whitelist.txt")).unwrap();
+        assert!(store.reload_if_changed(&dir, false));
+        let recovered = store.snapshot();
+        assert!(!recovered.paused && !recovered.policy_unavailable);
+        assert_eq!(recovered.whitelist, blocked.whitelist);
+        assert_eq!(recovered.blacklist, blocked.blacklist);
+        assert!(!dir.join("paused").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_config_preserves_whole_policy_and_recovers_independent_user_pause() {
+        for first_load in [false, true] {
+            for problem in ["nul", "utf8", "directory", "symlink"] {
+                for user_paused in [false, true] {
+                    let dir = std::env::temp_dir().join(format!(
+                        "sr_cfg_config_damage_{}_{}_{}_{}", crate::sys::current_pid(), first_load, problem, user_paused
+                    ));
+                    let _ = fs::remove_dir_all(&dir);
+                    fs::create_dir_all(&dir).unwrap();
+                    fs::write(dir.join("config.conf"), "MODE=blacklist\nDELAY_MS=900\n").unwrap();
+                    fs::write(dir.join("whitelist.txt"), "com.example.oldwhite\n").unwrap();
+                    fs::write(dir.join("blacklist.txt"), "com.example.oldblack\n").unwrap();
+                    if user_paused { fs::write(dir.join("paused"), "1\n").unwrap(); }
+                    let prior = if first_load { None } else { Some(ConfigStore::load_from_dir(&dir)) };
+                    fs::write(dir.join("whitelist.txt"), "com.example.newwhite\n").unwrap();
+                    fs::write(dir.join("blacklist.txt"), "com.example.newblack\n").unwrap();
+                    let config_path = dir.join("config.conf");
+                    damage_policy_file(&config_path, problem);
+                    if problem == "nul" { fs::write(&config_path, b"MODE=blacklist\0\n").unwrap(); }
+                    let store = if let Some(store) = prior {
+                        assert!(store.reload_if_changed(&dir, false));
+                        store
+                    } else {
+                        ConfigStore::load_from_dir(&dir)
+                    };
+                    let blocked = store.snapshot();
+                    assert!(blocked.paused && blocked.policy_unavailable);
+                    if first_load {
+                        assert_eq!(blocked.config, Config::default());
+                        assert!(blocked.whitelist.is_empty() && blocked.blacklist.is_empty());
+                    } else {
+                        assert_eq!(blocked.config.mode, WorkMode::Blacklist);
+                        assert_eq!(blocked.config.delay_ms, 900);
+                        assert_eq!(blocked.whitelist, HashSet::from(["com.example.oldwhite".to_string()]));
+                        assert_eq!(blocked.blacklist, HashSet::from(["com.example.oldblack".to_string()]));
+                    }
+                    assert_eq!(dir.join("paused").exists(), user_paused);
+                    let mut toggled = false;
+                    assert!(store.toggle_pause_with_disk(&dir, |_, _| { toggled = true; Ok(()) }).is_err());
+                    assert!(!toggled);
+
+                    if problem == "directory" { fs::remove_dir(&config_path).unwrap(); }
+                    else { fs::remove_file(&config_path).unwrap(); }
+                    fs::write(&config_path, "# repaired\nMODE='blacklist'\nDELAY_MS=1200\nSKIP_ACTIVE_AUDIO=no\n").unwrap();
+                    assert!(store.reload_if_changed(&dir, false));
+                    let recovered = store.snapshot();
+                    assert!(!recovered.policy_unavailable);
+                    assert_eq!(recovered.paused, user_paused);
+                    assert_eq!(recovered.config.mode, WorkMode::Blacklist);
+                    assert_eq!(recovered.config.delay_ms, 1200);
+                    assert!(!recovered.config.skip_active_audio);
+                    assert_eq!(recovered.whitelist, HashSet::from(["com.example.newwhite".to_string()]));
+                    assert_eq!(recovered.blacklist, HashSet::from(["com.example.newblack".to_string()]));
+                    assert_eq!(dir.join("paused").exists(), user_paused);
+                    let _ = fs::remove_dir_all(&dir);
+                }
+            }
+        }
     }
 
     #[test]
@@ -645,10 +863,13 @@ com.eg.valid_pkg2
         let dir = std::env::temp_dir().join(format!("sr_cfg_preserve_{}", crate::sys::current_pid()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.conf"), "").unwrap();
+        let store = ConfigStore::load_from_dir(&dir);
+        assert_eq!(store.snapshot().config, Config::default());
+        assert!(!store.snapshot().paused, "first-load empty config keeps default compatibility");
         fs::write(dir.join("config.conf"), "MODE=blacklist\nDELAY_MS=900\n").unwrap();
         fs::write(dir.join("blacklist.txt"), "com.example.target\n").unwrap();
-
-        let store = ConfigStore::load_from_dir(&dir);
+        assert!(store.reload_if_changed(&dir, false));
         assert_eq!(store.snapshot().config.mode, WorkMode::Blacklist);
 
         // Simulate transient 0-byte truncation during external edit -> must NOT revert to whitelist.
