@@ -147,7 +147,11 @@ pub fn append_history(
             if !meta.file_type().is_symlink() {
                 let before_ino = meta.ino();
                 let before_len = meta.len();
-                if let Ok(content) = fs::read_to_string(&hist_path) {
+                if let Ok(bytes) = fs::read(&hist_path) {
+                    // A partially written UTF-8 record must not permanently
+                    // disable retention. Preserve valid text and replace only
+                    // damaged sequences while compacting the existing ledger.
+                    let content = String::from_utf8_lossy(&bytes);
                     let mut lines: Vec<String> = content
                         .lines()
                         .filter(|l| !l.trim().is_empty())
@@ -307,6 +311,32 @@ mod tests {
         append_history(&dir, 1, "com.example.target", "removeTask", "stopped", "ok");
         assert_eq!(fs::read_to_string(dir.join("swipereaper.log")).unwrap(), "keep log\n");
         assert_eq!(fs::read_to_string(dir.join("history.tsv")).unwrap(), "keep history\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_history_is_compacted_without_losing_recent_valid_rows() {
+        let dir = std::env::temp_dir().join(format!("sr_hist_damaged_{}", sys::current_pid()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Seed the threshold in one write; the single normal append below must
+        // recover retention even when the damaged record is among the newest.
+        let mut existing = Vec::new();
+        for i in 0..COMPACT_HISTORY_LINES {
+            let row = format!("{}\t2026-01-01 00:00:00\tcom.eg.app\tremoveTask\tstopped\tok\n", 1700000000 + i);
+            existing.extend_from_slice(row.as_bytes());
+        }
+        existing.extend_from_slice(b"1700000400\t2026-01-01 00:00:00\tcom.eg.app\tremoveTask\tstopped\tbad\xff\n");
+        fs::write(dir.join("history.tsv"), existing).unwrap();
+        append_history(&dir, 1700000401, "com.eg.latest", "removeTask", "stopped", "ok");
+
+        let history = fs::read_to_string(dir.join("history.tsv")).unwrap();
+        let lines: Vec<_> = history.lines().collect();
+        assert_eq!(lines.len(), MAX_HISTORY_LINES);
+        assert_eq!(lines[0], "1700000202\t2026-01-01 00:00:00\tcom.eg.app\tremoveTask\tstopped\tok");
+        assert!(lines[198].ends_with("\tbad\u{fffd}"));
+        assert!(lines[199].starts_with("1700000401\t"));
+        assert!(lines[199].contains("\tcom.eg.latest\t"));
         let _ = fs::remove_dir_all(&dir);
     }
 
