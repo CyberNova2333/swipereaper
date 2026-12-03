@@ -158,6 +158,7 @@ test('package validator, core-protection check, and buildCommand allowlist rejec
   assert.equal(isCoreProtectedPackage('android'), true);
   assert.equal(isCoreProtectedPackage('com.android.systemui'), true);
   assert.equal(isCoreProtectedPackage('io.github.a13e300.ksuwebui'), true);
+  assert.equal(isCoreProtectedPackage('com.resukisu.resukisu'), true);
   assert.equal(isCoreProtectedPackage('com.dergoogler.mmrl.wx'), true);
   assert.equal(isCoreProtectedPackage('org.lsposed.manager'), true);
   assert.equal(isCoreProtectedPackage('com.android.providers.media'), true);

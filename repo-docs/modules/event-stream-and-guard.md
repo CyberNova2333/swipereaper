@@ -62,6 +62,7 @@ Task/Activity 诊断文本不参与授权，也不从任意位置搜索“swipe�
 ## 并发、缓存与边界注意事项
 
 - **连续划卡性能边界**：短时间内多条符合规则的移除事件可能形成一批到期任务；[daemon/src/scheduler.rs](../../daemon/src/scheduler.rs) 在 `AndroidExecutor` 内为 `dumpsys activity activities`、`dumpsys audio`、`dumpsys media_session` 启用 `300ms` 短时批缓存，减少单工作线程的重复 Binder 查询。
+- **Root 宿主固定保护**：Rust、Shell 和 WebUI 的核心保护表保持一致，包含 BakaSU 官方默认管理器包名 `com.resukisu.resukisu`；即使旧黑名单误含此包，两种策略模式都拒绝强停，新增名单写入也会拒绝。包名以[官方构建配置](https://github.com/Baka-SU/BakaSU/blob/8f80c0678b562177ebd96ac7a5b5310e6a21cb72/manager/build.gradle.kts)中的默认 `applicationId` 来源为依据；该构建允许 `KSU_PACKAGE_NAME` 覆盖，因此自定义包名不属于这个固定条目的覆盖范围。
 - **执行前保护确认**：动态保护快照只在整批查询成功时替换；部分失败保留原集合并停止放行。在缓存策略允许强停时，还会针对目标用户重新查询当前桌面、启用输入法与隐藏管理器，避免仅依赖 15 秒旧快照。这些查询只由待处理事件触发，不产生后台轮询。
 - **查询与动作边界**：关键查询非零退出、超时或输出截断时跳过强停；命令超时终止整组子进程。前台和音频查询结束后再次复核取消状态、当前前台和配置。所有强停均显式携带 `--user`，失败不扩大用户范围。
 - **音频身份与缓存**：UID 映射以 PackageManager 数据为依据，保留共享 UID 下全部包名；缓存关联 `packages.list` 的 inode、长度与修改时间，目标包缺失或文件改变时重新查询，无法确认身份时跳过。媒体会话须有完整 owner 与 package 字段，并按正式顺序读取 active 和首个 state；前台目标仅从已支持的正式行首字段提取，不采信元数据文本中的同名字样。

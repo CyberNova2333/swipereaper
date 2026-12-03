@@ -34,6 +34,7 @@ const CORE_PROTECTED_EXACT = new Set([
   'com.rifsxd.ksunext',
   'com.sukisu.ultra',
   'com.resukisu.ultra',
+  'com.resukisu.resukisu',
   'me.bmax.apatch',
   'com.dergoogler.mmrl',
   'com.dergoogler.mmrl.wx',

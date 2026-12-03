@@ -88,9 +88,11 @@ if [ "${MOCK_PM_SCALE:-0}" = "1" ]; then
 fi
 if [ "${1:-}" = "list" ] && [ "${2:-}" = "packages" ] && [ "${3:-}" = "-3" ]; then
     printf 'package:com.tencent.mm\npackage:com.example.game\npackage:com.hidden.magisk\n'
+    printf 'package:com.resukisu.resukisu\n'
 elif [ "${1:-}" = "list" ] && [ "${2:-}" = "packages" ]; then
     printf 'package:android\npackage:com.android.systemui\npackage:com.tencent.mm\npackage:com.example.game\n'
     printf 'package:com.hidden.magisk\npackage:io.github.a13e300.ksuwebui\n'
+    printf 'package:com.resukisu.resukisu\n'
     printf 'package:com.android.providers.bad/pkg\npackage:com.bad*glob\npackage:singleword\n'
 fi
 EOF
@@ -292,6 +294,7 @@ if (!d.ok || !byPkg.get("com.tencent.mm")?.thirdParty) process.exit(1);
 if (!byPkg.get("android")?.coreProtected) process.exit(2);
 if (!byPkg.get("com.hidden.magisk")?.coreProtected) process.exit(3);
 if (!byPkg.get("io.github.a13e300.ksuwebui")?.coreProtected) process.exit(4);
+if (!byPkg.get("com.resukisu.resukisu")?.coreProtected || byPkg.get("com.resukisu.resukisu")?.target) process.exit(6);
 if (byPkg.has("com.android.providers.bad/pkg") || byPkg.has("com.bad*glob") || byPkg.has("singleword")) process.exit(5);
 '
 
@@ -804,7 +807,7 @@ async function main() {
     reset();
     assert.equal(call(['set-config', 'DELAY_MS', '1200']).status, 0);
     assert.equal(call(batch()).status, 0, 'unrelated policy change must not conflict');
-    for (const pkg of ['com.android.systemui', 'com.hidden.magisk',
+    for (const pkg of ['com.android.systemui', 'com.hidden.magisk', 'com.resukisu.resukisu',
       'com.android.launcher3', 'com.google.android.inputmethod.latin']) {
       reset();
       const old = snapshot();
@@ -929,7 +932,7 @@ if grep -Fxq 'com.example.game' "$STATE_DIR/blacklist.txt"; then
     exit 1
 fi
 
-for prot_pkg in com.android.systemui com.hidden.magisk com.android.launcher3 com.google.android.inputmethod.latin; do
+for prot_pkg in com.android.systemui com.hidden.magisk com.resukisu.resukisu com.android.launcher3 com.google.android.inputmethod.latin; do
     if sr_test_shell "$MOD_DIR/control.sh" list-add blacklist "$prot_pkg" >/dev/null 2>&1; then
         echo "Expected list-add to reject protected pkg $prot_pkg" >&2
         exit 1

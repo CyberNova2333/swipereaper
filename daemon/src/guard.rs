@@ -32,6 +32,7 @@ const CORE_PROTECTED_EXACT: &[&str] = &[
     "com.rifsxd.ksunext",
     "com.sukisu.ultra",
     "com.resukisu.ultra",
+    "com.resukisu.resukisu",
     "me.bmax.apatch",
     "com.dergoogler.mmrl",
     "com.dergoogler.mmrl.wx",
@@ -666,6 +667,7 @@ mod tests {
         assert!(is_hardcoded_core_protected("com.android.providers.media"));
         assert!(is_hardcoded_core_protected("com.google.android.providers.gsf"));
         assert!(is_hardcoded_core_protected("me.weishu.kernelsu"));
+        assert!(is_hardcoded_core_protected("com.resukisu.resukisu"));
         assert!(is_hardcoded_core_protected("com.topjohnwu.magisk"));
         assert!(is_hardcoded_core_protected("me.bmax.apatch"));
         assert!(is_hardcoded_core_protected("io.github.a13e300.ksuwebui"));
@@ -697,6 +699,11 @@ mod tests {
         // Dynamic protection & hidden root manager always win even if added to blacklist
         bl.insert("com.android.launcher3".to_string());
         bl.insert("com.random.hiddenmagisk".to_string());
+        bl.insert("com.resukisu.resukisu".to_string());
+        assert_eq!(
+            evaluate_stop_decision("com.resukisu.resukisu", &cfg, &wl, &bl, &dyn_prot, true),
+            StopDecision::Skip(SkipReason::CoreProtected)
+        );
         assert_eq!(
             evaluate_stop_decision("com.random.hiddenmagisk", &cfg, &wl, &bl, &dyn_prot, true),
             StopDecision::Skip(SkipReason::CoreProtected)
@@ -749,6 +756,10 @@ mod tests {
         // Blacklist mode
         cfg.mode = WorkMode::Blacklist;
         cfg.allow_system_apps = false;
+        assert_eq!(
+            evaluate_stop_decision("com.resukisu.resukisu", &cfg, &wl, &bl, &dyn_prot, true),
+            StopDecision::Skip(SkipReason::CoreProtected)
+        );
         assert_eq!(
             evaluate_stop_decision("com.example.game", &cfg, &wl, &bl, &dyn_prot, true),
             StopDecision::Skip(SkipReason::NotBlacklisted)
