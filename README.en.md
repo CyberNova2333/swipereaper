@@ -68,6 +68,8 @@ Bundled Material Design 3 + KernelSU Monet WebUI (`module/webroot/`) works acros
 
 ## Build & Local Verification
 
+Building requires Rust with the `aarch64-linux-android` target, Android NDK r26+, `zip`, and host `flock`. The full test suite also uses Python 3, ShellCheck, Node.js, Dash, and BusyBox.
+
 ```sh
 make test    # Rust unit tests + shell integration tests + WebUI tests
 make lint    # ShellCheck POSIX sh lint
@@ -102,6 +104,8 @@ make lint    # ShellCheck POSIX sh lint
 Use `RELEASE_VERSION=v1.2.3 ./build.sh` for a stable override. `RELEASE_VERSION_CODE` accepts canonical decimal values from 0 to 2147483647. An unchanged version preserves the template code; other stable versions use `major * 10000 + minor * 100 + patch` when minor/patch are below 100 and the result fits. A prerelease override or a version outside these ranges requires an explicit code, for example `RELEASE_VERSION=1.2.4-rc.1+build.7 RELEASE_VERSION_CODE=1204001 ./build.sh`. Continue using increasing explicit codes after adopting a custom numbering series. The Release workflow exposes the same `tag` and `version_code` inputs; prerelease tag pushes require matching version/code in the source template, or a manual dispatch with an explicit code. CI verifies packaged metadata and uploads only the exact ZIP and checksum file for that release.
 
 Packaging checks zero warnings and a static ARM64 ELF, and includes the asset register plus notices from the exact Android and Rust toolchains. Missing required notice files fail the build. WebUI writes use explicit list membership and pause targets so a late successful operation is safe to retry.
+
+Within one checkout, `build.sh` holds a fixed `.build.lock` through compilation and packaging; the descriptor lock is released on process exit, and the lock file must not be deleted. Release builds use `daemon/target/module-build/`, separate from ordinary Cargo development output. A ZIP is compressed in a private directory under `dist/` and atomically replaces the final path only on success. Compiler/compressor failure or normal signal interruption leaves the previous complete package available. `python3 tests/build_pipeline_test.py` checks these paths with an isolated toolchain and does not require the NDK.
 
 ## License
 

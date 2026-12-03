@@ -60,6 +60,32 @@ if [ ! -x "$LINKER" ]; then
     exit 1
 fi
 
+if ! command -v flock >/dev/null 2>&1; then
+    echo "Error: Host flock is required to serialize builds in this checkout." >&2
+    exit 1
+fi
+
+# Cargo releases its own lock before packaging. Keep this descriptor locked until
+# the ZIP is published so another version cannot replace the binary we will copy.
+# Never unlink this file: waiters must continue locking the same inode.
+echo "==> Waiting for checkout build lock..."
+exec 9> "$ROOT_DIR/.build.lock"
+flock -x 9
+
+# Ordinary cargo development builds use daemon/target and must not replace the
+# version-injected release binary while the module package is being assembled.
+BUILD_TARGET_DIR="$ROOT_DIR/daemon/target/module-build"
+STAGE_DIR=
+ZIP_WORK_DIR=
+cleanup_build() {
+    if [ -n "$STAGE_DIR" ]; then rm -rf "$STAGE_DIR"; fi
+    if [ -n "$ZIP_WORK_DIR" ]; then rm -rf "$ZIP_WORK_DIR"; fi
+}
+trap cleanup_build 0
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 if ! rustup target list --installed 2>/dev/null | grep -qx 'aarch64-linux-android'; then
     echo "Installing Rust target aarch64-linux-android..."
     rustup target add aarch64-linux-android
@@ -72,11 +98,11 @@ CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$AR_TOOL" \
 RUSTFLAGS="${RUSTFLAGS:-} -D warnings -C target-feature=+crt-static -C link-arg=-Wno-unused-command-line-argument" \
 cargo build \
     --manifest-path "$ROOT_DIR/daemon/Cargo.toml" \
-    --target-dir "$ROOT_DIR/daemon/target" \
+    --target-dir "$BUILD_TARGET_DIR" \
     --release \
     --target aarch64-linux-android
 
-BIN_PATH="$ROOT_DIR/daemon/target/aarch64-linux-android/release/swipereaperd"
+BIN_PATH="$BUILD_TARGET_DIR/aarch64-linux-android/release/swipereaperd"
 [ -f "$BIN_PATH" ] || { echo "Error: Compiled binary missing at $BIN_PATH" >&2; exit 1; }
 
 BIN_INFO=$(file "$BIN_PATH" 2>/dev/null || true)
@@ -95,8 +121,11 @@ fi
 
 OUT_DIR="$ROOT_DIR/dist"
 OUT_ZIP="$OUT_DIR/$ZIP_NAME"
+if [ -L "$OUT_ZIP" ] || { [ -e "$OUT_ZIP" ] && [ ! -f "$OUT_ZIP" ]; }; then
+    echo "Error: Package destination must be absent or a regular file: $OUT_ZIP" >&2
+    exit 1
+fi
 STAGE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/swipereaper-stage.XXXXXX")
-trap 'rm -rf "$STAGE_DIR"' EXIT INT TERM
 
 mkdir -p "$OUT_DIR"
 cp -a "$ROOT_DIR/module/." "$STAGE_DIR/"
@@ -152,11 +181,16 @@ do
     [ -f "$shfile" ] && chmod 0755 "$shfile"
 done
 
-rm -f "$OUT_ZIP"
+# Compress beside the final path, then atomically publish. A failed or interrupted
+# compressor must leave the previous complete package available.
+ZIP_WORK_DIR=$(mktemp -d "$OUT_DIR/.swipereaper-zip.XXXXXX")
 (
     cd "$STAGE_DIR"
-    zip -r -9 -q "$OUT_ZIP" .
+    zip -r -9 -q "$ZIP_WORK_DIR/$ZIP_NAME" .
 )
+# The parent destination also makes mv reject a same-name directory that may
+# have appeared after the check, instead of moving the ZIP inside that directory.
+mv -f "$ZIP_WORK_DIR/$ZIP_NAME" "$OUT_DIR/"
 
 echo "==> Built flashable module package: $OUT_ZIP"
 ls -lh "$OUT_ZIP"

@@ -9,7 +9,7 @@
 | `daemon/` | 静态链接 `arm64-v8a` 原生守护进程 | `daemon/src/main.rs`, `logcat.rs`, `scheduler.rs` | 承载零轮询事件监听、鉴权、防抖与 `am force-stop` 主链路 |
 | `module/` | 跨框架安装、启动、Action 开关与 JSON 控制桥 | `module/lib/common.sh`, `control.sh`, `service.sh` | 负责设备端守护进程托管、配置保留升级及读写锁协同 |
 | `module/webroot/` | Material Design 3 + Monet 响应式 WebUI 控制台 | `module/webroot/api.mjs`, `app.mjs`, `index.html` | 向用户暴露运行状态、应用黑白名单编辑与拦截日志查询 |
-| `tests/` | Shell、构建版本与 WebUI 测试套件 | `tests/shell_test.sh`, `tests/build_version_test.sh`, `tests/webui.test.mjs` | 验证脚本安全性、锁恢复、版本一致性、协议校验及页面交互状态机 |
+| `tests/` | Shell、构建版本/并发打包与 WebUI 测试套件 | `tests/shell_test.sh`, `tests/build_version_test.sh`, `tests/build_pipeline_test.py`, `tests/webui.test.mjs` | 验证脚本安全性、锁恢复、版本一致性、产物发布、协议校验及页面交互状态机 |
 
 ---
 
@@ -74,6 +74,7 @@
 | --- | --- | --- | --- |
 | `tests/shell_test.sh` | 模块脚本隔离集成测试，覆盖配置批量保存/冲突/幂等及 `dash`/`busybox sh` 兼容 | `assert_contains`, mock `swipereaperd` | 本地开发、CI (`checks.yml`) 与 `make test` |
 | `tests/build_version_test.sh` | 8 组共享构建版本契约回归 | `sr_resolve_build_version`, `sr_check_module_prop` | 本地、三种 Shell 的 CI 校验与 `make test` |
+| `tests/build_pipeline_test.py` | 真实构建脚本的隔离工具链集成回归 | 并发版本、普通 Cargo 输出、失败/中断、仅守护构建与后续重试 | 本地、三种 Shell 的 CI 校验与 `make test`；无需 NDK/网络 |
 | `tests/webui.test.mjs` | 前端白名单、FIFO/迟到重试、元信息缓存、分页、主题与模拟 DOM 交互测试 | `createFakeDoc`, `FakeElement` | 本地开发、CI 与 `make test` |
 
 ---
@@ -83,6 +84,6 @@
 以下目录或产物在本责任地图中故意不逐一展开：
 - **`module/webroot/vendor/`**：包含原样随包分发的第三方上游库 `kernelsu@3.3.0`（`kernelsu.mjs`、`LICENSE-kernelsu.txt`、`NOTICE.txt`），遵循 `Apache-2.0` 保持不改动，许可登记见[资产与许可综合清单](../ASSETS_LICENSES.md)。
 - **`scripts/version.sh`、`build.sh`、`Makefile`、`.github/`**：共享解析 `RELEASE_VERSION` / `RELEASE_VERSION_CODE`，将同一有效版本用于包名、staging `module.prop`、daemon 编译环境和发行记录；保留源码模板。默认保留模板编号，其它稳定版本可自动推导，预发布覆盖须显式编号。CI 校验并仅上传本次 ZIP 与校验文件。验证入口为 `./build.sh`、`tests/build_version_test.sh` 与 `make test`。
-- **`daemon/target/` 与 `dist/`**：编译与打包生成的中间/分发产物，不纳入源码版本控制。
+- **`.build.lock`、`daemon/target/` 与 `dist/`**：固定描述符锁串行保护同工作副本的编译到打包；发行专用 `daemon/target/module-build/` 与普通 Cargo 输出隔离。ZIP 在 `dist/` 私有目录完整压缩后原子替换，失败保留旧成品。这些文件不纳入源码版本控制；锁文件不要删除。
 
 证据状态：除特别标注外，本页基于当前源码已确认。

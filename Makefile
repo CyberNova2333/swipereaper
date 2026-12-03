@@ -12,6 +12,7 @@ test:
 	cargo test --manifest-path daemon/Cargo.toml
 	sh tests/shell_test.sh
 	sh tests/build_version_test.sh
+	python3 tests/build_pipeline_test.py
 	node --test tests/webui.test.mjs
 
 lint:

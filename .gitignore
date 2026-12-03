@@ -1,5 +1,7 @@
 /daemon/target/
 /dist/
+/.build.lock
+__pycache__/
 *.zip
 *.tmp.*
 .DS_Store

@@ -111,7 +111,7 @@ swipereaper/
 
 ## 本地构建与测试
 
-构建环境依赖：`rustc`/`cargo`（含 `aarch64-linux-android` target）、Android NDK r26+、`zip`、`shellcheck`、`node`、`dash`/`busybox`。
+构建环境依赖：`rustc`/`cargo`（含 `aarch64-linux-android` target）、Android NDK r26+、`zip`、宿主 `flock`；完整本地测试还需要 `python3`、`shellcheck`、`node`、`dash`/`busybox`。
 
 ```sh
 # 1. 运行全部宿主测试（Rust 单测 + Shell 集成测试 + WebUI 测试）
@@ -134,6 +134,8 @@ RELEASE_VERSION=1.2.4-rc.1+build.7 RELEASE_VERSION_CODE=1204001 ./build.sh
 `RELEASE_VERSION_CODE` 是可选的规范十进制整数（项目范围 `0–2147483647`）。未改变模板版本时保留模板编号；其它稳定版本默认按 `major × 10000 + minor × 100 + patch` 推导，要求 minor、patch 小于 100 且结果未溢出。覆盖成预发布版本或超出自动编号范围时须显式提供编号；旧编码不能自动表达 RC 到正式版的升级顺序。使用自定义编号系列后，后续发行应继续显式使用递增编号。
 
 构建强制零告警、校验静态 ARM64 ELF，并随包保留资产清单和实际工具链的许可声明；缺少必需文件时构建失败。
+
+同一工作副本的 `build.sh` 通过固定 `.build.lock` 串行完成编译、复制和打包；文件描述符随进程退出自动释锁，锁文件不要删除。发行构建使用 `daemon/target/module-build/`，与普通 Cargo 开发构建分离。ZIP 在 `dist/` 内的临时目录压缩完成后原子替换目标文件；编译、压缩失败或正常信号中断不会预先删除上一次完整产物。`python3 tests/build_pipeline_test.py` 用隔离工具链验证这些行为，不需要 NDK。
 
 在 GitHub Actions「[构建与发版](.github/workflows/release.yml)」中，推送 `v*` 标签或手动触发 `workflow_dispatch`（默认勾选 `dry_run` 仅演练构建，取消勾选即发布 Release）会自动校验测试、编译静态产物并生成附带 `SHA256SUMS` 的发行包。手动填写的 `tag` 与 `version_code` 使用同一解析规则；推送预发布标签时，源码模板须已持有对应版本及编号，或改用手动工作流显式提供编号。构建和发布均核对包内版本，仅上传本次精确匹配的 ZIP 与校验文件。
 

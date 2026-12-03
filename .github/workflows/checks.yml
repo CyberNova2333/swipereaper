@@ -99,6 +99,12 @@ jobs:
       - name: 运行 WebUI 单元测试
         run: node --test tests/webui.test.mjs
 
+      - name: 校验并发构建与产物原子发布
+        run: |
+          python3 tests/build_pipeline_test.py sh
+          python3 tests/build_pipeline_test.py dash
+          python3 tests/build_pipeline_test.py busybox sh
+
       - name: 校验项目元数据 meta.json 格式
         run: |
           python3 - <<'PY'
