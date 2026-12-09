@@ -73,7 +73,7 @@ swipereaper/
 │   ├── webroot/                    # Material Design 3 + KernelSU Monet WebUI
 │   │   ├── {index.html,style.css,api.mjs,app.mjs,contract.mjs,native-entry.mjs}
 │   │   └── vendor/{kernelsu.mjs,LICENSE-kernelsu.txt,NOTICE.txt}
-│   ├── module.prop                 # id=swipereaper, version=v1.2.0
+│   ├── module.prop                 # id=swipereaper, version=v1.2.1
 │   ├── skip_mount                  # 跳过系统分区挂载
 │   ├── customize.sh                # arm64-v8a 校验与 /data/adb/swipereaper/ 保留升级
 │   ├── service.sh                  # sys.boot_completed=1 后异步延迟 10s 拉起守护进程
@@ -84,7 +84,7 @@ swipereaper/
 ├── tests/                          # Rust 单测 (daemon/src/*.rs)、Shell 集成测试与 WebUI 测试
 ├── repo-docs/                      # 中文仓库导读与源码证据映射
 ├── .github/workflows/              # checks.yml / release.yml / sync-assets-licenses.yml
-├── build.sh                        # 一键交叉编译 arm64-v8a 静态 ELF 并打包 SwipeReaper-v1.2.0.zip
+├── build.sh                        # 一键交叉编译 arm64-v8a 静态 ELF 并打包 SwipeReaper-v1.2.1.zip
 └── Makefile                        # build / daemon / test / lint / clean
 ```
 

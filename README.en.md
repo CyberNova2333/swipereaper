@@ -59,7 +59,7 @@ flowchart TD
 - `public-demo/`: Original sample data and an in-memory adapter for the shared UI; excluded from the native ZIP.
 - `tests/`: Rust unit tests (`daemon/src/*.rs`), POSIX shell integration tests (`tests/shell_test.sh`), and Node WebUI tests (`tests/webui.test.mjs`).
 - `.github/workflows/`: Modular `checks.yml`, `release.yml`, and `sync-assets-licenses.yml`.
-- `build.sh` / `Makefile`: Local NDK cross-compilation and flashable ZIP packaging (`dist/SwipeReaper-v1.2.0.zip`).
+- `build.sh` / `Makefile`: Local NDK cross-compilation and flashable ZIP packaging (`dist/SwipeReaper-v1.2.1.zip`).
 
 ---
 
@@ -80,7 +80,7 @@ Building requires Rust with the `aarch64-linux-android` target, Android NDK r26+
 ```sh
 make test    # Rust unit tests + shell integration tests + WebUI tests
 make lint    # ShellCheck POSIX sh lint
-./build.sh   # Cross-compile static arm64-v8a binary & package dist/SwipeReaper-v1.2.0.zip
+./build.sh   # Cross-compile static arm64-v8a binary & package dist/SwipeReaper-v1.2.1.zip
 ```
 
 ---
