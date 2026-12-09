@@ -8,7 +8,7 @@
 **所对应的仓库版本及发行物：** `main` 分支工作树；源码默认版本见 `module/module.prop`，构建覆盖后的实际发行版本及编号见包内 `module.prop` 与 `licenses/build-toolchains.txt`
 **记录覆盖范围及尚未核实部分：** 已核实本仓库全部受版本控制源码与载荷，包括 `daemon/`（Rust 原生守护进程）、`module/`（Magisk / KernelSU / APatch 跨框架脚本、MD3 Monet WebUI 第一方代码、默认配置模板）、`module/webroot/vendor/`（上游 `kernelsu` JS 库 v3.3.0，`Apache-2.0`）、`tests/`、`scripts/`、`public-demo/` 原创样例及静态发布工具、`build.sh`、`Makefile`、`.github/` 及文档文件。构建时使用的 Android NDK / Bionic 与 Rust 标准库不以源码副本存入本仓，但其运行库材料可能静态链接进发行二进制；构建脚本随包复制实际工具链声明并记录版本（见 `C-02`、`C-03`）。公开网页仅分发第一方界面/纯校验与原创样例，不包含原生桥、控制脚本、NDK/Rust 二进制、KernelSU 或浏览器验收工具；五份项目许可/说明文件与对应源码链接随网页产物提供。宿主设备组件不随包分发（`/system/bin/logcat`、`dumpsys`、`am`、`pm`、`settings`、BusyBox）。
 
-**清单最后更新日期：** `2026-12-03`
+**清单最后更新日期：** `2026-12-09`
 **配套附加条款：** [中文完整文本](./LICENSE-ADDITIONAL_TERMS-zh-CN.md)；[英文参考译文](./LICENSE-ADDITIONAL_TERMS-en.md)；[工程实施指南](./IMPLEMENTATION-GUIDE.zh-en.md)
 
 > **填写状态：本清单已依据本仓库实际文件、Git 提交配置与各上游原始许可文本核实填写。** 四个分区的排列与配套附加条款 v1.6.7-r4 第 3.2、7.1 款一致；本清单如实记录已核实范围与未覆盖范围，不扩大或缩减任何上游有效许可证授予的权利，也不以列名方式向第三方材料追加限制。
@@ -38,6 +38,7 @@
 | 记录编号 | 姓名、笔名或组织名称及真实角色 | Git 或平台账户关联 | 实际贡献及材料范围 | 提交、PR 或其他事实依据 | 附加条款意见状态及授权记录编号 |
 | --- | --- | --- | --- | --- | --- |
 | `P-01` | CyberNova（项目维护者、原作者、版权持有人、许可人；Git 角色：Committer, Author） | `https://github.com/CyberNova2333` / `295488275+CyberNova2333@users.noreply.github.com` | 本仓库全部第一方原创材料，包括 `daemon/` 原生 Rust 守护进程、`module/` Shell 脚本及默认模板、`module/webroot/` 第一方界面、纯校验与原生入口，`public-demo/` 原创演示样例、测试套件、构建/CI 脚本及项目文档（`AGPL-3.0-only`）；不含第三方组件 `module/webroot/vendor/*` | 本仓库 Git 历史及根目录 `meta.json` | `[附加条款：已明确同意]`（见 `AUTH-01`） |
+| `P-02` | GLM（Git 贡献者；Git 角色：Co-authored-by） | `noreply@zhipuai.com` | 见本仓库 Git 提交历史（待维护者核实具体材料与权属范围） | 本仓库 Git 提交历史（自动检测新增） | `[附加条款：未发表意见]`（见 `AUTH-02`） |
 
 ### 1.2 授权事实与范围索引
 
@@ -46,6 +47,7 @@
 | 授权记录编号及关联主体 | 实际声明主体与代表权限依据 | 材料、提交及版本范围 | 附加要求的覆盖范围 | 第 9.5—9.6 款附加许可的覆盖范围 | 声明、有效许可或证明依据 |
 | --- | --- | --- | --- | --- | --- |
 | `AUTH-01`；`P-01` | CyberNova（本人，对其原创受版权保护材料享有完整版权与许可权限） | 本仓库由 CyberNova 原创编写的全部第一方源码、模块脚本、WebUI 界面（`vendor/` 除外）、构建脚本、测试与文档（至 `main` 当前版本及后续由本人提交并标明适用的版本） | 已明确同意适用 `LICENSE-ADDITIONAL_TERMS-zh-CN.md` **v1.6.7-r4** 全部附加要求（第 7(b)/(c)/(d) 条） | 已明确授权适用 `LICENSE-ADDITIONAL_TERMS-zh-CN.md` **v1.6.7-r4** 第 9.5—9.6 款有条件的附加许可豁免（仅限于本人享有权利的原创部分，不代第三人授予） | 仓库根目录 `meta.json`（`additionalTermsConsent.CyberNova = true`）及仓库公开发布记录 |
+| `AUTH-02`；`P-02` | GLM（尚未核实实际声明主体与代表权限） | 见本仓库 Git 历史中对应提交（待核实） | 未覆盖（尚无可核实明确同意；自动化工作流不代授同意） | 未覆盖（尚无可核实明确授权；不得由提交记录推定） | 尚无可核实明确意见；依 v1.6.7-r4 第 1.7—1.9 款保留原基础许可边界 |
 
 ### 1.3 应保留的项目材料声明
 
