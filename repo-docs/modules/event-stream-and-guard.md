@@ -52,6 +52,7 @@ Task/Activity 诊断文本不参与授权，也不从任意位置搜索“swipe�
 | 任务 `#150` (`com.example.music`, `u0`) 划卡后 800ms 到期 | `SKIP_ACTIVE_AUDIO=true`；`dumpsys audio` 含 `u/pid:10200/555 state:started` 且 PackageManager 的 UID 映射包含该包 | `AndroidExecutor::is_playing_audio` 命中 Android 10–12 `u/pid` 映射 | 跳过强停，记为 `skipped` / `active-audio` |
 | 任务 `#160` (`com.miui.home`, `u0`) 误入 `blacklist.txt` 且 `MODE=blacklist` | `GuardState` 解析到当前默认桌面为 `com.miui.home` | `evaluate_stop_decision` 命中 `SkipReason::DefaultLauncher` | 硬性豁免，记为 `skipped` / `default-launcher` |
 | 工作分身用户 `u10` 上划卡关闭 `com.tencent.mm`，机主 `u0` 同包在前台 | 队列键为 `(10, "com.tencent.mm")`，前台跟踪键为 `(0, "com.tencent.mm")` | 防抖到期调用 `am force-stop --user 10 com.tencent.mm` | 仅清理工作用户 `u10` 残留，不影响机主前台会话 |
+| 划掉白名单内性能工具 `com.omarea.vtools` 的最近任务卡片，进程持有前台服务 (`vis FGS`, adj 100) | `MODE=whitelist` 且包在 `whitelist.txt`，第三方应用 | `evaluate_stop_decision` 命中 `SkipReason::Whitelisted`，模块零介入 | 记 `skipped` / `whitelisted`。真机核验：同秒 ColorOS 自有查杀 `o-kill(40) K\|null with swipe up` 连前台服务进程一并回收，通知随 FGS 拆除消失，约 11 秒后应用自带 `KeepAliveService` (`restartService`) 自启恢复；同批划掉核心保护 Root 管理器 `com.resukisu.resukisu` 时则是 AOSP `remove task` 空缓存回收 (adj 905)。豁免只表示本模块不强停，平台任务移除与 OEM 划卡查杀均在模块判定之外 |
 
 ## 包级强行停止与设置按钮
 
