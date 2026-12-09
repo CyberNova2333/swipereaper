@@ -1315,9 +1315,9 @@ export function mountApp(doc, apiCall, options = {}) {
     els.appsListTitle.textContent = listWhitelist ? '白名单豁免范围' : '黑名单强停范围';
     els.appsModeHint.textContent = listWhitelist
       ? listConfig.allowSystemApps
-        ? '白名单模式：勾选保护第三方应用；非核心系统应用可勾选加入黑名单强停。'
-        : '白名单模式：开启开关的应用划卡放行，其余第三方应用划卡后自动强停。'
-      : '黑名单模式：仅勾选加入黑名单的应用会在划卡后被强停，其余应用保留。';
+        ? '白名单模式：勾选保护第三方应用，非核心系统应用可加入黑名单强停；更改先入草稿，需点底部「应用更改」保存后生效。'
+        : '白名单模式：开启开关的应用划卡放行，其余第三方应用划卡后自动强停；更改先入草稿，需点底部「应用更改」保存后生效。'
+      : '黑名单模式：仅勾选加入黑名单的应用会在划卡后被强停，其余应用保留；更改先入草稿，需点底部「应用更改」保存后生效。';
 
     if (els.manualPkgList && state.lastSyncedMode !== listConfig.mode) {
       els.manualPkgList.value = listConfig.mode;
@@ -1488,10 +1488,16 @@ export function mountApp(doc, apiCall, options = {}) {
       const { locked, listKey, checked, actionMode, switchDisabled, ariaLabel } = rowState;
       const meta = state.appMeta.get(app.pkg);
       const label = meta?.label || state.appLabels.get(app.pkg) || app.pkg;
+      // The draft overlay makes staged rows look identical to applied ones.
+      // Track the per-row divergence so the card and its switch can mark a
+      // not-yet-saved state instead of presenting it as active policy.
+      const pendingChange = Boolean(state.listsBaseline && ['whitelist', 'blacklist'].some(key =>
+        state.listsBaseline[key].includes(app.pkg) !== state.listsDraft[key].includes(app.pkg)));
 
       const cardClasses = ['pkg-row', 'app-card'];
       if (checked) cardClasses.push('is-enabled');
       if (locked) cardClasses.push('is-locked');
+      if (pendingChange) cardClasses.push('is-pending');
       const row = createEl(doc, 'article', cardClasses.join(' '));
       row.dataset.pkg = app.pkg;
 
@@ -1526,8 +1532,7 @@ export function mountApp(doc, apiCall, options = {}) {
       }
 
       const badges = createEl(doc, 'div', 'pkg-badges');
-      if (state.listsBaseline && ['whitelist', 'blacklist'].some(key =>
-        state.listsBaseline[key].includes(app.pkg) !== state.listsDraft[key].includes(app.pkg))) {
+      if (pendingChange) {
         badges.appendChild(createAppTag(doc, '未应用', 'warn'));
       }
       badges.appendChild(createAppTag(doc, app.thirdParty ? '第三方' : '系统', app.thirdParty ? 'secondary' : 'neutral'));

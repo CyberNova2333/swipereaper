@@ -1989,6 +1989,9 @@ test('list edits are local and both page drafts survive header refresh and indep
     appSwitch(doc).click();
     assert.equal(appSwitch(doc).getAttribute('aria-checked'), 'true');
     assert.ok(!status.whitelist.includes('com.example.game'));
+    const stagedRow = doc.querySelectorAll('.app-card.is-pending[data-pkg="com.example.game"]')[0];
+    assert.ok(stagedRow, 'a staged whitelist entry must mark its row as pending');
+    assert.match(doc.getElementById('apps-mode-hint').textContent, /应用更改/);
     appSwitch(doc).click();
     assert.equal(doc.getElementById('apply-lists').disabled, true);
     assert.equal(mutations(calls).length, 0);
@@ -2014,6 +2017,7 @@ test('list edits are local and both page drafts survive header refresh and indep
     assert.equal(doc.getElementById('apply-lists').disabled, true);
     assert.equal(doc.getElementById('lists-pending').hidden, true);
     assert.doesNotMatch(doc.getElementById('apps-list').textContent, /未应用/);
+    assert.equal(doc.querySelectorAll('.app-card.is-pending').length, 0);
     appSwitch(doc).click();
     doc.getElementById('apply-config').click();
     await waitForUi(() => /配置已保存/.test(doc.getElementById('config-action-message').textContent) && !doc.getElementById('refresh').disabled);

@@ -706,6 +706,15 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
   border-color: color-mix(in srgb, var(--md-sys-color-primary) 34%, transparent);
 }
 .app-card.is-locked { background: var(--md-sys-color-surface-container-low); cursor: default; }
+/* Staged edits keep the switch shape of an applied entry; an amber track warns
+   that the checked state is still a draft and stops nothing until applied. */
+.app-card.is-pending .switch[aria-checked="true"] .switch-track {
+  background: var(--warn-container);
+  border-color: var(--on-warn-container);
+}
+.app-card.is-pending .switch[aria-checked="true"] .switch-thumb {
+  background: var(--on-warn-container);
+}
 .app-card:not(.is-locked):active { transform: scale(0.992); }
 .pkg-row.is-enabled:not(.app-card) {
   border-color: var(--md-sys-color-primary);
