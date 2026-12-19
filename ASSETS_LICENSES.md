@@ -8,7 +8,7 @@
 **所对应的仓库版本及发行物：** `main` 分支工作树；源码默认版本见 `module/module.prop`，构建覆盖后的实际发行版本及编号见包内 `module.prop` 与 `licenses/build-toolchains.txt`
 **记录覆盖范围及尚未核实部分：** 已核实本仓库全部受版本控制源码与载荷，包括 `daemon/`（Rust 原生守护进程）、`module/`（Magisk / KernelSU / APatch 跨框架脚本、MD3 Monet WebUI 第一方代码、默认配置模板）、`module/webroot/vendor/`（上游 `kernelsu` JS 库 v3.3.0，`Apache-2.0`）、`tests/`、`scripts/`、`public-demo/` 原创样例及静态发布工具、`build.sh`、`Makefile`、`.github/` 及文档文件。构建时使用的 Android NDK / Bionic 与 Rust 标准库不以源码副本存入本仓，但其运行库材料可能静态链接进发行二进制；构建脚本随包复制实际工具链声明并记录版本（见 `C-02`、`C-03`）。公开网页仅分发第一方界面/纯校验与原创样例，不包含原生桥、控制脚本、NDK/Rust 二进制、KernelSU 或浏览器验收工具；五份项目许可/说明文件与对应源码链接随网页产物提供。宿主设备组件不随包分发（`/system/bin/logcat`、`dumpsys`、`am`、`pm`、`settings`、BusyBox）。
 
-**清单最后更新日期：** `2026-12-09`
+**清单最后更新日期：** `2026-12-19`
 **配套附加条款：** [中文完整文本](./LICENSE-ADDITIONAL_TERMS-zh-CN.md)；[英文参考译文](./LICENSE-ADDITIONAL_TERMS-en.md)；[工程实施指南](./IMPLEMENTATION-GUIDE.zh-en.md)
 
 > **填写状态：本清单已依据本仓库实际文件、Git 提交配置与各上游原始许可文本核实填写。** 四个分区的排列与配套附加条款 v1.6.7-r4 第 3.2、7.1 款一致；本清单如实记录已核实范围与未覆盖范围，不扩大或缩减任何上游有效许可证授予的权利，也不以列名方式向第三方材料追加限制。
@@ -64,6 +64,7 @@
 | `T-01`；gemini-code-assist（AI 编程辅助工具） | `200291788+gemini-code-assist@users.noreply.github.com`（https://github.com/apps/gemini-code-assist） | 在人类维护者（`P-01` CyberNova）指令、审阅与提交操作下参与工程辅助（Git 字段角色：Co-authored-by） | 代码草拟、多轮安全/性能审查、测试编写与文档整理（以 Git 历史 `Co-authored-by` 记录为准） | `P-01`（工具本身非版权许可授权主体） | 已核实 Git 历史中存在该工具签名记录；工具及技术账户本身不标注附加条款同意状态，权属与许可依附加条款第 1.4、1.8 款按实际人类权利人及有效许可判断 |
 | `T-02`；Codex（AI 编程辅助工具） | `codex@openai.com` | 在人类维护者（`P-01` CyberNova）指令与提交授权下参与工程辅助（Git 字段角色：Co-authored-by） | 代码审查、回归测试、修复、构建发版与文档同步（以 Git 历史 `Co-authored-by` 记录为准） | `P-01`（工具本身非版权许可授权主体） | 工具及技术账户本身不标注附加条款同意状态，权属与许可依附加条款第 1.4、1.8 款按实际人类权利人及有效许可判断 |
 | `T-03`；ChatGPT（AI 编程辅助工具） | `noreply@openai.com` | 在维护者（`P-01` CyberNova）明确指令与提交/部署授权下使用 AgentDock、GitHub 集成（Git 字段角色：Co-authored-by） | 公开样例演示、共用界面入口拆分、测试与文档同步；以对应 Git 历史为准 | `P-01`（工具本身非版权许可授权主体） | 不增加人类许可主体，不改变原材料许可或同意记录 |
+| `T-04`；Claude（AI 编程辅助工具） | `noreply@anthropic.com` | 在人类维护者指令、审阅与提交操作下参与工程辅助（Git 字段角色：Co-authored-by） | 见本仓库 Git 提交历史 `Co-authored-by` / 工具记录 | 待关联实际人类主体（工具本身非版权许可授权主体） | 由工作流自 Git 历史自动登记；工具本身不标注附加条款同意状态，依 v1.6.7-r4 第 1.4、1.8 款处理 |
 
 本次独立审查与修复通过 ChatGPT 中的 Codex 辅助，使用 AgentDock 与 GitHub 集成读取和修改维护者工作区。该工具记录不增加人类许可主体，不替代实际 Git 作者和提交者记录。
 
