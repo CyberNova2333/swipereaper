@@ -30,7 +30,7 @@ concurrency:
 
 jobs:
   test:
-    name: Rust 单测、ShellCheck / POSIX Sh 集成测试与 WebUI 测试
+    name: 运行集成测试和界面测试
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:

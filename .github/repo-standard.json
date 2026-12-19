@@ -1,0 +1,32 @@
+{
+  "schemaVersion": "1.0.0",
+  "repository": "CyberNova2333/swipereaper",
+  "visibility": "public",
+  "category": "plugin",
+  "description": "面向 Magisk / KernelSU / APatch 的事件驱动 Android 划卡即停模块，使用 Rust 守护进程识别最近任务移除，并提供前台、音频与核心组件保护及本机 WebUI。",
+  "topics": [
+    "android",
+    "apatch",
+    "daemon",
+    "force-stop",
+    "kernelsu",
+    "magisk",
+    "root",
+    "rust",
+    "webui"
+  ],
+  "homepage": null,
+  "license": "AGPL-3.0-only",
+  "readme": {
+    "primary": "zh-CN",
+    "languages": [
+      "zh-CN",
+      "en"
+    ]
+  },
+  "docsSite": null,
+  "workflows": {
+    "ci": ".github/workflows/checks.yml",
+    "docsPages": null
+  }
+}
