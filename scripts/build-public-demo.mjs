@@ -120,6 +120,7 @@ export async function buildPublicDemo({ rootDir = DEFAULT_ROOT, outputDir, expec
     await fs.writeFile(path.join(stage, 'index.html'), renderHtml(inputs.get('module/webroot/index.html').toString('utf8'), info), { flag: 'wx' });
     await fs.writeFile(path.join(stage, '.nojekyll'), '', { flag: 'wx' });
     await fs.writeFile(path.join(stage, 'CNAME'), new URL(SITE_URL).hostname + '\n', { flag: 'wx' });
+    await fs.writeFile(path.join(stage, 'robots.txt'), 'User-agent: ClaudeBot\nDisallow: /\n\nUser-agent: Claude-SearchBot\nDisallow: /\n\nUser-agent: Claude-User\nDisallow: /\n\nUser-agent: Claude-Web\nDisallow: /\n\nUser-agent: anthropic-ai\nDisallow: /\n\nUser-agent: *\nAllow: /\n', { flag: 'wx' });
     await fs.writeFile(path.join(stage, 'demo-info.json'), jsonBytes(info), { flag: 'wx' });
     await fs.writeFile(path.join(stage, 'public-demo/build-info.mjs'), '// Generated from this exact build.\nexport const BUILD_INFO = Object.freeze(' + JSON.stringify(info) + ');\n', { flag: 'wx' });
     const files = [];

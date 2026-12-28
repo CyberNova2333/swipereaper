@@ -8,7 +8,7 @@ export const COPY_FILES = Object.freeze([
   'ASSETS_LICENSES.md', 'IMPLEMENTATION-GUIDE.zh-en.md',
 ]);
 export const GENERATED_FILES = Object.freeze([
-  '.nojekyll', 'CNAME', 'index.html', 'demo-info.json', 'public-demo/build-info.mjs',
+  '.nojekyll', 'CNAME', 'robots.txt', 'index.html', 'demo-info.json', 'public-demo/build-info.mjs',
 ]);
 export const PUBLIC_FILES = Object.freeze([...COPY_FILES, ...GENERATED_FILES].sort());
 export const INPUT_FILES = Object.freeze([...COPY_FILES, 'module/webroot/index.html',
