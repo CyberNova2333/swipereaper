@@ -23,7 +23,7 @@
 [build-public-demo.mjs](../../scripts/build-public-demo.mjs) 只复制 [public-demo-files.mjs](../../scripts/public-demo-files.mjs) 中的固定清单，基于原模块 HTML 生成演示入口。公开产物不包含 `api.mjs`、`native-entry.mjs`、`vendor/`、Shell 控制脚本或守护进程。CSP 禁止运行期连接、worker、frame 和对象；本地校验还检查模块依赖闭包、原生引用与外部资源。页面本身的 HTML/CSS/ESM 仍需同源加载；源码与说明链接是用户主动导航，不是后台 API 请求。
 
 - `demo-info.json` 记录完整 `sourceCommit`、对应源码地址、`sourceDirty`、源文件指纹 `revision`，以及原创样例、本页内存、无原生桥/系统动作等边界。
-- `publication-files.json` 记录每个源输入和全部 16 个发布文件（含固定域名 `CNAME`）的路径、字节数与 SHA-256。清单不哈希自身；CI 将清单原字节摘要作为可信输出传给公网验证阶段。
+- `publication-files.json` 记录每个源输入和全部 17 个发布文件（含固定域名 `CNAME` 与 `robots.txt`）的路径、字节数与 SHA-256。清单不哈希自身；CI 将清单原字节摘要作为可信输出传给公网验证阶段。
 - `public-demo/build-info.mjs` 与 JSON 回执逐字段一致，界面直接显示对应源码身份。
 - 五份项目许可/说明文件原样随公开产物提供。原生 ZIP 仍照常携带它实际使用的 KernelSU、NDK、Rust 声明；这些组件不进入公开网页。
 - 正式构建要求干净检出、精确 SHA 和尚不存在的输出目录。输入符号链接、未知输出文件、摘要变化、缺失许可或来源不符均失败；失败的临时构建目录会清理，不覆盖旧产物。

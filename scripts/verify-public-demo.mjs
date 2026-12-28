@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { REPOSITORY, SITE_URL, COPY_FILES, PUBLIC_FILES, INPUT_FILES, CSP } from './public-demo-files.mjs';
+import { REPOSITORY, SITE_URL, COPY_FILES, PUBLIC_FILES, INPUT_FILES, CSP, ROBOTS_TXT } from './public-demo-files.mjs';
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const jsonBytes = value => Buffer.from(JSON.stringify(value, null, 2) + '\n');
 function ensure(ok, message) { if (!ok) throw new Error(message); }
@@ -28,6 +28,7 @@ function checkReceipt(info, manifest, expectedSource, allowDirty) {
 }
 function checkContent(files, info) {
   ensure(files.get('CNAME').toString('utf8') === new URL(SITE_URL).hostname + '\n', 'Unexpected CNAME hostname');
+  ensure(files.get('robots.txt').toString('utf8') === ROBOTS_TXT, 'Unexpected robots.txt content');
   const html = files.get('index.html').toString('utf8');
   ensure(html.includes('content="' + CSP + '"'), 'Strict demo CSP missing');
   ensure(html.includes('data-demo="true"') && html.includes('id="demo-description"') && html.includes('<noscript>'), 'Visible sample disclosure missing');

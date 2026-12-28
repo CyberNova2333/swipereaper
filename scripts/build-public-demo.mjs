@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { REPOSITORY, SITE_URL, COPY_FILES, PUBLIC_FILES, INPUT_FILES, CSP } from './public-demo-files.mjs';
+import { REPOSITORY, SITE_URL, COPY_FILES, PUBLIC_FILES, INPUT_FILES, CSP, ROBOTS_TXT } from './public-demo-files.mjs';
 import { verifyDirectory } from './verify-public-demo.mjs';
 
 const DEFAULT_ROOT = fileURLToPath(new URL('../', import.meta.url));
@@ -120,7 +120,7 @@ export async function buildPublicDemo({ rootDir = DEFAULT_ROOT, outputDir, expec
     await fs.writeFile(path.join(stage, 'index.html'), renderHtml(inputs.get('module/webroot/index.html').toString('utf8'), info), { flag: 'wx' });
     await fs.writeFile(path.join(stage, '.nojekyll'), '', { flag: 'wx' });
     await fs.writeFile(path.join(stage, 'CNAME'), new URL(SITE_URL).hostname + '\n', { flag: 'wx' });
-    await fs.writeFile(path.join(stage, 'robots.txt'), 'User-agent: ClaudeBot\nDisallow: /\n\nUser-agent: Claude-SearchBot\nDisallow: /\n\nUser-agent: Claude-User\nDisallow: /\n\nUser-agent: Claude-Web\nDisallow: /\n\nUser-agent: anthropic-ai\nDisallow: /\n\nUser-agent: *\nAllow: /\n', { flag: 'wx' });
+    await fs.writeFile(path.join(stage, 'robots.txt'), ROBOTS_TXT, { flag: 'wx' });
     await fs.writeFile(path.join(stage, 'demo-info.json'), jsonBytes(info), { flag: 'wx' });
     await fs.writeFile(path.join(stage, 'public-demo/build-info.mjs'), '// Generated from this exact build.\nexport const BUILD_INFO = Object.freeze(' + JSON.stringify(info) + ');\n', { flag: 'wx' });
     const files = [];

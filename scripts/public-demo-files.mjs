@@ -15,3 +15,7 @@ export const INPUT_FILES = Object.freeze([...COPY_FILES, 'module/webroot/index.h
   'scripts/build-public-demo.mjs', 'scripts/verify-public-demo.mjs', 'scripts/public-demo-files.mjs',
 ].sort());
 export const CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; worker-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
+export const BLOCKED_CRAWLERS = Object.freeze([
+  'ClaudeBot', 'Claude-SearchBot', 'Claude-User', 'Claude-Web', 'anthropic-ai',
+]);
+export const ROBOTS_TXT = BLOCKED_CRAWLERS.map(agent => `User-agent: ${agent}\nDisallow: /\n`).join('\n') + '\nUser-agent: *\nAllow: /\n';

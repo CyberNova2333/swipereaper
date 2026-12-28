@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto';
 import { createDemoClient } from '../public-demo/client.mjs';
 import { buildPublicDemo } from '../scripts/build-public-demo.mjs';
 import { verifyDirectory, verifyLive } from '../scripts/verify-public-demo.mjs';
-import { INPUT_FILES, PUBLIC_FILES, SITE_URL } from '../scripts/public-demo-files.mjs';
+import { INPUT_FILES, PUBLIC_FILES, ROBOTS_TXT, SITE_URL } from '../scripts/public-demo-files.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const lists = s => ({
@@ -130,6 +130,16 @@ test('public build is source-bound, deterministic and contains only the approved
   assert.match(html, /blob\/[0-9a-f]{40}\/README.md/);
   assert.doesNotMatch(html, /\/internal\/|native-entry.mjs/);
   assert.equal(await fs.readFile(path.join(built, 'CNAME'), 'utf8'), 'swipereaper.cbnv.me\n');
+  const robots = await fs.readFile(path.join(built, 'robots.txt'), 'utf8');
+  assert.equal(robots, ROBOTS_TXT);
+  assert.deepEqual(robots.trimEnd().split('\n\n'), [
+    'User-agent: ClaudeBot\nDisallow: /',
+    'User-agent: Claude-SearchBot\nDisallow: /',
+    'User-agent: Claude-User\nDisallow: /',
+    'User-agent: Claude-Web\nDisallow: /',
+    'User-agent: anthropic-ai\nDisallow: /',
+    'User-agent: *\nAllow: /',
+  ]);
   assert.equal(JSON.parse(await fs.readFile(path.join(built, 'demo-info.json'))).publicUrl, SITE_URL);
   await assert.rejects(buildPublicDemo({ rootDir: fixture, outputDir: built }), /already exists/);
   await assert.rejects(buildPublicDemo({ rootDir: fixture, outputDir: path.join(temporary, 'wrong'), expectedSource: '0'.repeat(40) }), /Source commit mismatch/);
@@ -163,6 +173,19 @@ test('a different CNAME is rejected even when its public digest is recomputed', 
   entry.sha256 = createHash('sha256').update(bytes).digest('hex');
   await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
   await assert.rejects(verifyDirectory(altered), /Unexpected CNAME/);
+});
+
+test('a tampered robots.txt is rejected even when its public digest is recomputed', async () => {
+  const altered = await copyBuild();
+  const bytes = Buffer.from('User-agent: *\nAllow: /\n');
+  await fs.writeFile(path.join(altered, 'robots.txt'), bytes);
+  const manifestPath = path.join(altered, 'publication-files.json');
+  const manifest = JSON.parse(await fs.readFile(manifestPath));
+  const entry = manifest.files.find(file => file.path === 'robots.txt');
+  entry.bytes = bytes.length;
+  entry.sha256 = createHash('sha256').update(bytes).digest('hex');
+  await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+  await assert.rejects(verifyDirectory(altered), /Unexpected robots\.txt/);
 });
 
 test('local dirty review cannot silently become a release build', async () => {
