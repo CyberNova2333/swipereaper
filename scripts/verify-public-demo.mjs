@@ -35,9 +35,17 @@ function checkContent(files, info) {
   ensure(html.includes(info.correspondingSource), 'Exact source link missing');
   ensure(!html.includes('/internal/') && !html.includes('native-entry.mjs') && !html.includes('ksu:'), 'Native HTML reference leaked');
   const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)];
-  ensure(scripts.length === 1 && scripts[0][1].includes('src="public-demo/entry.mjs"') && scripts[0][2].trim() === '', 'Unexpected executable HTML');
+  ensure(
+    scripts.length === 2
+      && scripts[0][1].includes('src="public-demo/anti-claude.js"')
+      && scripts[0][1].includes('data-anti-claude="1"')
+      && scripts[0][2].trim() === ''
+      && scripts[1][1].includes('src="public-demo/entry.mjs"')
+      && scripts[1][2].trim() === '',
+    'Unexpected executable HTML'
+  );
   for (const [name, bytes] of files) {
-    if (!name.endsWith('.mjs') && !name.endsWith('.css')) continue;
+    if (!name.endsWith('.js') && !name.endsWith('.mjs') && !name.endsWith('.css')) continue;
     const text = bytes.toString('utf8');
     ensure(!/\bfetch\s*\(|XMLHttpRequest|WebSocket|EventSource|\bnavigator\.|(?:globalThis|window)\.ksu|\/data\/adb|\/system\/bin|ksu:\/\/|from\s*['"]node:|\bimport\s*\(/.test(text), 'Host/network capability leaked: ' + name);
     for (const match of text.matchAll(/(?:import|export)\s+[\s\S]*?\bfrom\s*['"]([^'"]+)['"]/g)) {

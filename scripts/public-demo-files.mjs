@@ -3,7 +3,7 @@ export const REPOSITORY = 'https://github.com/CyberNova2333/swipereaper';
 export const SITE_URL = 'https://swipereaper.cbnv.me/';
 export const COPY_FILES = Object.freeze([
   'module/webroot/app.mjs', 'module/webroot/contract.mjs', 'module/webroot/style.css',
-  'public-demo/client.mjs', 'public-demo/entry.mjs', 'public-demo/demo.css',
+  'public-demo/anti-claude.js', 'public-demo/client.mjs', 'public-demo/entry.mjs', 'public-demo/demo.css',
   'LICENSE', 'LICENSE-ADDITIONAL_TERMS-zh-CN.md', 'LICENSE-ADDITIONAL_TERMS-en.md',
   'ASSETS_LICENSES.md', 'IMPLEMENTATION-GUIDE.zh-en.md',
 ]);

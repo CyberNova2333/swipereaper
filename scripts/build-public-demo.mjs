@@ -30,7 +30,7 @@ function renderHtml(template, info) {
   html = replaceOnce(html, '  <link rel="stylesheet" href="/internal/colors.css">\n', '');
   html = replaceOnce(html, 'href="style.css"', 'href="module/webroot/style.css"');
   html = replaceOnce(html, '<script type="module" src="native-entry.mjs"></script>',
-    '<link rel="stylesheet" href="public-demo/demo.css">\n  <script type="module" src="public-demo/entry.mjs"></script>');
+    '<link rel="stylesheet" href="public-demo/demo.css">\n  <script src="public-demo/anti-claude.js" data-anti-claude="1"></script>\n  <script type="module" src="public-demo/entry.mjs"></script>');
   const csp = /(<meta http-equiv="Content-Security-Policy" content=")[^"]*(">)/g;
   if ([...html.matchAll(csp)].length !== 1) throw new Error('CSP marker missing');
   html = html.replace(csp, (_all, a, b) => a + CSP + b);
